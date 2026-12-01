@@ -177,6 +177,27 @@ class ApiKeyTests(CourseTestCase):
             limiter.record("9.9.9.9")
             self.assertEqual(set(limiter.failures), {"9.9.9.9"})
 
+    def test_the_limiter_keeps_only_what_it_needs(self):
+        now = [1000.0]
+        limiter = FailureLimiter(limit=3, window=60)
+        with patch("server.api_keys.time.monotonic", lambda: now[0]):
+            for client in ("a", "b", "a", "c"):
+                limiter.record(client)
+                now[0] += 10
+            # In order of latest failure, so the next to expire is first.
+            self.assertEqual(list(limiter.failures), ["b", "a", "c"])
+            for _ in range(5):
+                limiter.record("b")
+                now[0] += 1
+            # Only the latest three, but that's still enough to be limited.
+            self.assertEqual(len(limiter.failures["b"]), 3)
+            self.assertTrue(limiter.is_limited("b"))
+            self.assertFalse(limiter.is_limited("a"))
+            # "a" is forgotten exactly a window after its latest failure, by any check.
+            now[0] = 1020.0 + 60
+            self.assertFalse(limiter.is_limited("someone else"))
+            self.assertEqual(list(limiter.failures), ["c", "b"])
+
     def fail_from(self, forwarded_for, times=10):
         for _ in range(times):
             response = self.post(f"/offerings/{CS61A}/api/sudo/refresh_state", json={},
