@@ -16,7 +16,7 @@ import secrets
 import sys
 import threading
 import time
-from collections import defaultdict, deque
+from collections import deque
 
 from flask import Flask, abort, current_app, g, request
 
@@ -85,27 +85,35 @@ def client_address() -> str:
 
 
 class FailureLimiter:
-    """Counts failed key attempts per client in a sliding window."""
+    """Counts failed key attempts per client in a sliding window.
+
+    Only clients with failures still in the window are kept, so clients that
+    never fail, or whose failures have expired, take no memory."""
 
     def __init__(self, limit: int, window: float):
         self.limit, self.window = limit, window
-        self.failures = defaultdict(deque)
+        self.failures: dict[str, deque] = {}
         self.lock = threading.Lock()
 
-    def _recent(self, client: str, now: float) -> deque:
-        attempts = self.failures[client]
-        while attempts and attempts[0] <= now - self.window:
-            attempts.popleft()
-        return attempts
+    def _prune(self, now: float):
+        """Forget failures older than the window, and clients left with none."""
+        for client in list(self.failures):
+            attempts = self.failures[client]
+            while attempts and attempts[0] <= now - self.window:
+                attempts.popleft()
+            if not attempts:
+                del self.failures[client]
 
     def is_limited(self, client: str) -> bool:
         with self.lock:
-            return len(self._recent(client, time.monotonic())) >= self.limit
+            self._prune(time.monotonic())
+            return len(self.failures.get(client, ())) >= self.limit
 
     def record(self, client: str):
         with self.lock:
             now = time.monotonic()
-            self._recent(client, now).append(now)
+            self._prune(now)
+            self.failures.setdefault(client, deque()).append(now)
 
 
 def init_api_keys(app: Flask):
