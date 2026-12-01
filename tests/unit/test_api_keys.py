@@ -197,6 +197,9 @@ class ApiKeyTests(CourseTestCase):
             now[0] = 1020.0 + 60
             self.assertFalse(limiter.is_limited("someone else"))
             self.assertEqual(list(limiter.failures), ["c", "b"])
+        # With no failures allowed, no history would be kept to check against.
+        with self.assertRaises(ValueError):
+            FailureLimiter(limit=0, window=60)
 
     def fail_from(self, forwarded_for, times=10):
         for _ in range(times):
