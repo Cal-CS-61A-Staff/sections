@@ -1,67 +1,122 @@
-"""Adding students to a section by email, which looks unknown students up in bCourses."""
+"""Adding students to a section by email, which looks students who aren't in
+Sections yet up on the course's bCourses roster."""
 
 from unittest.mock import patch
 
-from canvasapi.exceptions import InvalidAccessToken
-from flask import g
+from canvasapi.exceptions import Forbidden, InvalidAccessToken
 
-from server.models import Offering, Section, User, db
-from tests.unit.support import CS61A, CourseTestCase
+from server.models import Section, User, db
+from tests.unit.support import CourseTestCase
+
+GET_ROSTER = "server.state.canvas_service.get_roster"
+
+
+def entry(canvas_id, email, name=None):
+    """A student as canvas_service.get_roster lists them."""
+    return {"canvas_id": canvas_id, "email": email, "name": name or f"Student {canvas_id}"}
 
 
 class AddStudentsTests(CourseTestCase):
+    def section_emails(self):
+        db.session.remove()
+        return sorted(student.email for student in db.session.get(Section, self.section_id).students)
+
+    def add_with_roster(self, emails, roster):
+        self.authorize()
+        with patch(GET_ROSTER, return_value=roster) as get_roster:
+            result = self.add_students(emails)
+        return result, get_roster
+
     def test_existing_students_need_no_canvas_token(self):
-        with patch("server.state.canvas_service.get_student_from_email") as lookup:
+        with patch(GET_ROSTER) as get_roster:
             self.assertTrue(self.add_students("known@test")["success"])
-        lookup.assert_not_called()
+        get_roster.assert_not_called()
+
+    def test_email_lookups_ignore_case(self):
+        with patch(GET_ROSTER) as get_roster:
+            self.assertTrue(self.add_students("KNOWN@Test")["success"])
+        get_roster.assert_not_called()  # found the existing person, no Canvas lookup
+        self.assertEqual(User.query.count(), 2)
 
     def test_expired_or_missing_token_requests_reauthentication_without_partial_batch(self):
         for expires_in in (None, -1):
             with self.subTest(expires_in=expires_in):
                 if expires_in is not None:
                     self.authorize(expires_in)
-                with patch("server.state.canvas_service.get_student_from_email") as lookup:
+                with patch(GET_ROSTER) as get_roster:
                     result = self.add_students("known@test,new@test")
                 self.assertFalse(result["success"])
-                self.assertIn("sign in", result["message"])
-                lookup.assert_not_called()
-                db.session.remove()
-                self.assertEqual(db.session.get(Section, self.section_id).students, [])
-
-    def test_fresh_token_is_passed_to_canvas(self):
-        self.authorize()
-        with patch("server.state.canvas_service.get_student_from_email", return_value=("555", "New")) as lookup:
-            self.assertTrue(self.add_students("new@test")["success"])
-        lookup.assert_called_once_with("new@test", "access")
-        db.session.remove()
-        new = User.query.filter_by(email="new@test").one()
-        # Recorded by Canvas id, so a later email change still finds them.
-        self.assertEqual((new.canvas_id, new.student_offerings), ("555", {"cs61a"}))
-        self.assertEqual([s.id for s in new.sections], [self.section_id])
+                self.assertIn("sign in with Canvas again", result["message"])
+                get_roster.assert_not_called()
+                self.assertEqual(self.section_emails(), [])
 
     def test_revoked_token_requests_reauthentication(self):
         self.authorize()
-        with patch("server.state.canvas_service.get_student_from_email", side_effect=InvalidAccessToken("revoked")):
+        with patch(GET_ROSTER, side_effect=InvalidAccessToken("revoked")):
             result = self.add_students("new@test")
         self.assertFalse(result["success"])
-        self.assertIn("sign in", result["message"])
+        self.assertIn("sign in with Canvas again", result["message"])
 
-    def test_canvas_lookup_uses_the_display_name(self):
-        from server import canvas_service
+    def test_new_student_is_matched_by_email_not_login(self):
+        result, get_roster = self.add_with_roster("new@test", [entry("555", "new@test", "Display Name")])
+        self.assertTrue(result["success"], result)
+        get_roster.assert_called_once_with("access")
+        new = User.query.filter_by(email="new@test").one()
+        # Recorded by Canvas id, so a later email change still finds them.
+        self.assertEqual((new.canvas_id, new.name, new.student_offerings), ("555", "Display Name", {"cs61a"}))
+        self.assertEqual(self.section_emails(), ["new@test"])
 
-        class Enrollment:
-            user = {"id": 555, "login_id": "new@test", "name": "Legal Name", "short_name": "Display Name"}
+    def test_saves_the_email_as_bcourses_has_it(self):
+        result, _ = self.add_with_roster("New@Test", [entry("555", "new@test")])
+        self.assertTrue(result["success"], result)
+        self.assertEqual(self.section_emails(), ["new@test"])
 
-        client = patch("server.canvas_service._client").start()
-        self.addCleanup(patch.stopall)
-        client.return_value.get_course.return_value.get_enrollments.return_value = [Enrollment()]
-        with self.app.test_request_context():
-            g.offering = Offering.query.filter_by(canvas_id=CS61A).one()
-            self.assertEqual(canvas_service.get_student_from_email("new@test", "token"), ("555", "Display Name"))
-            self.assertIsNone(canvas_service.get_student_from_email("other@test", "token"))
+    def test_reads_the_roster_once_for_several_new_students(self):
+        roster = [entry("555", "a@test"), entry("556", "b@test"), entry("557", "c@test")]
+        result, get_roster = self.add_with_roster("a@test, b@test known@test c@test", roster)
+        self.assertTrue(result["success"], result)
+        get_roster.assert_called_once()
+        # Each is in one lab at a time, so this lab ends up with all of them.
+        self.assertEqual(self.section_emails(), ["a@test", "b@test", "c@test", "known@test"])
 
-    def test_email_lookups_ignore_case(self):
-        with patch("server.state.canvas_service.get_student_from_email") as lookup:
-            self.assertTrue(self.add_students("KNOWN@Test")["success"])
-        lookup.assert_not_called()  # found the existing person, no Canvas lookup
-        self.assertEqual(User.query.count(), 2)
+    def test_someone_not_on_the_roster_adds_no_one(self):
+        result, _ = self.add_with_roster("a@test missing@test", [entry("555", "a@test")])
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "No student in this course on bCourses has the email missing@test.")
+        self.assertEqual(self.section_emails(), [])
+        self.assertIsNone(User.query.filter_by(email="a@test").one_or_none())
+
+    def test_refuses_an_email_two_students_share(self):
+        result, _ = self.add_with_roster("twin@test", [entry("555", "twin@test"), entry("556", "TWIN@test")])
+        self.assertFalse(result["success"])
+        self.assertIn("2 students in this course on bCourses have the email twin@test", result["message"])
+        self.assertEqual(self.section_emails(), [])
+
+    def test_says_so_when_bcourses_shares_no_emails(self):
+        result, _ = self.add_with_roster("new@test", [entry("555", None), entry("556", None)])
+        self.assertFalse(result["success"])
+        self.assertIn("doesn't show your account students' emails", result["message"])
+
+    def test_blank_input_matches_no_one(self):
+        # Not the students bCourses shares no email for.
+        result, get_roster = self.add_with_roster("  ", [entry("555", None), entry("556", "a@test")])
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "Enter the email of at least one student to add.")
+        get_roster.assert_not_called()
+
+    def test_canvas_refusing_or_down_is_a_failure_not_a_crash(self):
+        self.authorize()
+        for error, says in ((Forbidden("user not authorized"), "can't see this course's students"),
+                            (ConnectionError("down"), "couldn't reach bCourses")):
+            with self.subTest(error=error):
+                with patch(GET_ROSTER, side_effect=error):
+                    result = self.add_students("new@test")
+                self.assertFalse(result["success"])
+                self.assertIn(says, result["message"])
+                self.assertIn("look up students who aren't in Sections yet", result["message"])
+
+    def test_staff_cant_be_added_as_students(self):
+        result = self.add_students("staff@test")
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"],
+                         "staff@test is on staff in this course, so they can't be added as a student.")

@@ -145,6 +145,23 @@ def clean_url(label: str, value, column) -> str | None:
     return value
 
 
+def find_on_roster(roster: list[dict], email: str) -> dict | None:
+    """The student on a bCourses ``roster`` (canvas_service.get_roster) whose
+    email is ``email``, ignoring case, or None if there's none.
+
+    Fails rather than guess if several students there have that email, and
+    if bCourses shared no one's email, since then not finding it means nothing."""
+    wanted = email.strip().lower()
+    matches = [entry for entry in roster if wanted and (entry["email"] or "").strip().lower() == wanted]
+    if len(matches) > 1:
+        raise Failure(f"{len(matches)} students in this course on bCourses have the email {email}, so "
+                      "Sections can't tell which one to add. Contact the Sections maintainers.")
+    if not matches and not any(entry["email"] for entry in roster):
+        raise Failure(f"bCourses doesn't show your account students' emails, so Sections can't look up "
+                      f"{email} there. A course admin can add new students with Sync bCourses Students.")
+    return matches[0] if matches else None
+
+
 def add_student_helper(student: User, target_section: Section):
     # Only the target's offering matters; the person may be in other offerings too.
     sections = student.sections_in(target_section.course)
@@ -787,10 +804,10 @@ def create_state_client(app: flask.Flask):
         db.session.commit()
         return refresh_state()
 
-    def bcourses_roster() -> list[dict]:
+    def bcourses_roster(doing: str = "sync students") -> list[dict]:
         """The course's students on bCourses (canvas_service.get_roster), or a
-        Failure saying why they can't be read."""
-        sign_in_again = Failure("Syncing with bCourses needs a recent Canvas sign-in in this browser. "
+        Failure saying why they can't be read in order to do ``doing``."""
+        sign_in_again = Failure(f"To {doing}, Sections needs a recent Canvas sign-in in this browser. "
                                 "Log out and sign in with Canvas again, then retry.")
         access_token = current_token(current_user)
         if access_token is None:
@@ -803,10 +820,10 @@ def create_state_client(app: flask.Flask):
             # Canvas says why: "Insufficient scopes on access token" (the developer
             # key) or "user not authorized to perform that action" (their role).
             current_app.logger.warning("Canvas refused the course's students: %s", e)
-            raise Failure("Your bCourses account can't see this course's students, so Sections can't sync them.")
+            raise Failure(f"Your bCourses account can't see this course's students, so Sections can't {doing}.")
         except Exception:
             current_app.logger.exception("Couldn't get the course's students from Canvas")
-            raise Failure("Sections couldn't reach bCourses to sync students. Try again in a few minutes.")
+            raise Failure(f"Sections couldn't reach bCourses to {doing}. Try again in a few minutes.")
         if not roster:
             # More likely a problem in bCourses than a course with no students;
             # syncing would remove everyone.
@@ -1014,35 +1031,25 @@ def create_state_client(app: flask.Flask):
         section_id = int(section_id)
         section = Section.query.filter_by(id=section_id, course=get_course()).one()
         check_can_edit(section)
-        access_token = current_token(current_user)
-        for email in parse_emails(emails):
+        # People already in the course need nothing from bCourses. For anyone
+        # else, the course's bCourses students are read once, as a sync reads
+        # them, and matched by email (a bCourses login is a CalNet UID).
+        roster = None
+        emails = [email for email in parse_emails(emails) if email]
+        if not emails:
+            raise Failure("Enter the email of at least one student to add.")
+        for email in emails:
             student = offering_member(email=email)
             if student is not None and student.is_staff:
-                raise Failure("Attempted to add staff: {student.name}")
+                raise Failure(f"{student.email} is on staff in this course, so they can't be added as a student.")
             if student is None:
-                # Existing students need no Canvas token; unknown students need a fresh login.
-                if access_token is None:
-                    raise Failure(
-                        "Canvas authorization has expired. Please log out and sign in "
-                        "with Canvas again, then retry adding students."
-                    )
-                try:
-                    found = canvas_service.get_student_from_email(email, access_token)
-                except (InvalidAccessToken, Unauthorized):
-                    raise Failure(
-                        "Canvas authorization is no longer valid. Please log out and sign in "
-                        "with Canvas again, then retry adding students."
-                    )
-                except Exception:
-                    return Failure(
-                        "Adding student failed. Make sure the email is correct "
-                        "and belongs to this class."
-                    )
-
-                if not found:
-                    raise Failure("Could not find email that belongs to this class")
-                canvas_id, canvasname = found
-                student = find_or_add_person(email, canvasname, canvas_id=canvas_id)
+                if roster is None:
+                    roster = bcourses_roster("look up students who aren't in Sections yet")
+                found = find_on_roster(roster, email)
+                if found is None:
+                    raise Failure(f"No student in this course on bCourses has the email {email}.")
+                # Their email as bCourses has it, as a sync or their sign-in would save it.
+                student = find_or_add_person(found["email"], found["name"], canvas_id=found["canvas_id"])
                 student.set_role(get_course(), is_staff=False)
             add_student_helper(student, section)
         db.session.commit()
