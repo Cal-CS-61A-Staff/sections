@@ -208,6 +208,16 @@ def term_slug(start_at: str | None) -> str:
     return season + match.group(2)
 
 
+def term_start(start_at: str | None) -> int | None:
+    """The offering's ``start_at`` (ISO 8601, from Canvas) in Unix seconds, or
+    None if it's unknown, e.g. for an offering linked from the monorepo that
+    no member has opened the offerings page for since."""
+    try:
+        return int(datetime.fromisoformat(start_at).timestamp()) if start_at else None
+    except ValueError:
+        return None
+
+
 def export_file_name(name: str) -> str:
     """e.g. "cs61a-fa26-rosters.csv" for CS 61A in Fall 2026: the course code,
     lowercased with anything but letters and digits dropped, then the term, so
@@ -315,6 +325,7 @@ def create_state_client(app: flask.Flask):
             "sections": [],
             "currentUser": None,
             "course": get_course_name(),
+            "termStart": term_start(g.offering.start_at),
             # Signed out, only what the sign-in page shows.
             "config": {"message": config.message if config else ""},
             "serviceAccountEmail": None,

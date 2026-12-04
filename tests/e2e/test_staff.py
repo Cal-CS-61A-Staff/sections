@@ -73,3 +73,13 @@ def test_ta_deletes_a_session_started_by_mistake(site, database):
     assert site.has_text("(not started)")
     assert sessions() == 0
     assert attendance_of(database) == []
+
+
+def test_add_missing_session_lists_only_this_terms_weeks(site):
+    # The course's term started on Wednesday 2023-08-23 and the lab meets on Mondays, so
+    # the list is the 20 Mondays from August 28, not every week since sections' 2021 base week.
+    site.visit(f"{OFFERING}/section/{LAB_ID}", TA)
+    site.click("Add Missing Session")
+    items = site.wait(lambda: site.driver.find_elements("css selector", ".modal .list-group-item"))
+    assert len(items) == 20
+    assert items[0].text.startswith("August 28")

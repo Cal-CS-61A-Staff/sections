@@ -1,9 +1,11 @@
 import Button from "react-bootstrap/Button";
 import ListGroup from "react-bootstrap/ListGroup";
 import Modal from "react-bootstrap/Modal";
+import { useContext } from "react";
 import styled from "styled-components";
 import { sessionStartTimes } from "./models";
 import type { Section } from "./models";
+import StateContext from "./StateContext";
 import useSectionAPI from "./useSectionAPI";
 
 type Props = {
@@ -18,7 +20,8 @@ const FloatRightDiv = styled.div`
 
 export default function AddSessionModal({ section, show, onClose }: Props) {
   const startSession = useSectionAPI("start_session");
-  const startTimes = sessionStartTimes(section);
+  const { termStart } = useContext(StateContext);
+  const startTimes = sessionStartTimes(section, termStart);
 
   return (
     <Modal show={show} onHide={onClose}>
