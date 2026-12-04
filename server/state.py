@@ -401,27 +401,20 @@ def create_state_client(app: flask.Flask):
         Backend API functions calling fetch_section should be
         called using the useSectionAPI hook in frontend.
         """
-        section_id = int(section_id)
-        section = Section.query.filter_by(id=section_id, course=get_course()).first()
-        if not section:
-            return {
-                "id": section_id,
-                "staff": None,
-                "students": [],
-                "enrollmentCount": 0,
-                "description": "",
-                "capacity": -1,
-                "canSelfEnroll": False,
-                "needsEnrollmentCode": False,
-                "tags": "",
-                "enrollmentCode": None,
-
-                "name": "",
-                "startTime": -1,
-                "endTime": -1,
-                "location": "",
-                "callLink": ""
-            }
+        # Any ID that isn't a section of this offering, e.g. one since deleted
+        # or reset, or a mistyped section page URL. Postgres refuses to compare
+        # the 32-bit id column with a bigger number, so those aren't queried.
+        # Only whole numbers count: int() would turn 12.9 into 12 and true into 1.
+        if isinstance(section_id, int) and not isinstance(section_id, bool):
+            number = section_id
+        elif isinstance(section_id, str) and re.fullmatch(r"[0-9]+", section_id):
+            number = int(section_id)
+        else:
+            number = None
+        section = Section.query.filter_by(id=number, course=get_course()).one_or_none() \
+            if number is not None and 0 < number <= 2**31 - 1 else None
+        if section is None:
+            raise Failure(f"Section #{section_id} doesn't exist in this course. It may have been deleted.")
         return section.full_json
 
     @api
