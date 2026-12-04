@@ -37,6 +37,18 @@ def set_contains(column, item: str):
     return (literal(",") + db.func.coalesce(column, "") + literal(",")).contains(f",{item},", autoescape=True)
 
 
+def clean_tags(tags) -> List[str]:
+    """``tags`` without surrounding spaces, blanks or repeats, in order. Tags are
+    typed as "Regular, Scholars" (the Settings tab) or split from a sheet's
+    cell, and the course pages color a tag by its exact name."""
+    cleaned = []
+    for tag in tags:
+        tag = tag.strip()
+        if tag and tag not in cleaned:
+            cleaned.append(tag)
+    return cleaned
+
+
 def current_course_key():
     """The current offering's key, or None outside an offering's pages."""
     return g.offering.key if "offering" in g else None
@@ -77,12 +89,12 @@ class Section(db.Model):
     # sessions: List[Session] is a backref defined on Session
 
     @property
-    def tags(self):
-        return self.tag_string.split(",")
+    def tags(self) -> List[str]:
+        return clean_tags(self.tag_string.split(","))
 
     @tags.setter
     def tags(self, tags: List[str]):
-        self.tag_string = ",".join(tags)
+        self.tag_string = ",".join(clean_tags(tags))
 
     @property
     def needs_enrollment_code(self):

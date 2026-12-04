@@ -71,7 +71,7 @@ class SheetImportsTests(CourseTestCase):
         room_a_id = room_a.id
 
         # A new TA, a bigger room, and a new section.
-        rows[0] = ["new@test", "New TA", "40", "Room A", "M", "10:00a", "11:00a", "Scholars", "FALSE", "Lab"]
+        rows[0] = ["new@test", "New TA", "40", "Room A", "M", "10:00a", "11:00a", " Scholars, ", "FALSE", "Lab"]
         rows.append(["staff@test", "Staff", "30", "Room C", "T", "10:00a", "11:00a", "", "TRUE", "Lab"])
         self.assertEqual(self.import_cs61a_sections(*rows), (1, 2))
         self.assertEqual(Section.query.filter_by(course="cs61a", location="Room A").count(), 1)
