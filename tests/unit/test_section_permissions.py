@@ -49,6 +49,17 @@ class SectionEditorTests(CourseTestCase):
     def test_other_staff_can_still_view_the_section(self):
         self.assertTrue(self.api("fetch_section", section_id=str(self.section_id)).get_json()["success"])
 
+    def test_a_section_that_isnt_here_fails_with_a_message(self):
+        # Deleted, another offering's, or a mistyped URL, including IDs too big for the id column.
+        for section_id in ("999999", str(self.data8_section_id), "abc", "99999999999999"):
+            with self.subTest(section_id=section_id):
+                response = self.api("fetch_section", section_id=section_id)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.get_json(), {
+                    "success": False,
+                    "message": f"Section #{section_id} doesn't exist in this course. It may have been deleted.",
+                })
+
     def test_the_sections_ta_can_edit_it(self):
         self.sign_in(db.session.get(User, self.other.id))
         for method, args in self.edits():
