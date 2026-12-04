@@ -83,3 +83,13 @@ def test_add_missing_session_lists_only_this_terms_weeks(site):
     items = site.wait(lambda: site.driver.find_elements("css selector", ".modal .list-group-item"))
     assert len(items) == 20
     assert items[0].text.startswith("August 28")
+
+
+def test_a_deleted_sections_page_says_so_and_links_home(site):
+    # e.g. a bookmark to a section that was deleted, or removed by Reset Sections
+    site.visit(f"{OFFERING}/section/999999", TA)
+    site.wait(lambda: site.has_text("Couldn't open section"))
+    assert site.has_text("Section #999999 doesn't exist in this course. It may have been deleted.")
+    site.click("Back to course home")
+    site.wait(lambda: site.driver.current_url.rstrip("/") == f"{site.base_url}{OFFERING}")
+    assert not site.has_text("Couldn't open section")
