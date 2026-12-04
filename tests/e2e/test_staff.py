@@ -78,7 +78,7 @@ def test_ta_deletes_a_session_started_by_mistake(site, database):
 def test_a_deleted_sections_page_says_so_and_links_home(site):
     # e.g. a bookmark to a section that was deleted, or removed by Reset Sections
     site.visit(f"{OFFERING}/section/999999", TA)
-    site.wait(lambda: site.has_text("Couldn't open section #999999"))
+    site.wait(lambda: site.has_text("Couldn't open section"))
     assert site.has_text("Section #999999 doesn't exist in this course. It may have been deleted.")
     site.click("Back to course home")
     site.wait(lambda: site.driver.current_url.rstrip("/") == f"{site.base_url}{OFFERING}")

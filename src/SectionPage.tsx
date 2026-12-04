@@ -32,10 +32,17 @@ export default function SectionPage({ id }: Props): React.ReactNode {
   // at the top of the page says why.
   const [failedId, setFailedId] = useState<ID | null>(null);
 
-  // Set when a section arrives, so the page can tell a failed load from a slow one.
-  const loaded = useRef(false);
+  // The section this page is for, and the last one shown. A late answer for a
+  // section the page has since moved on from is ignored, so it can't stand in
+  // for the current one, and comparing the two tells a failed load from a slow one.
+  const wantedId = useRef<ID | null>(null);
+  const shownId = useRef<ID | null>(null);
   const showSection = useCallback((loadedSection: SectionDetails) => {
-    loaded.current = true;
+    if (loadedSection.id !== wantedId.current) {
+      return;
+    }
+    shownId.current = loadedSection.id;
+    setFailedId(null);
     setSection(loadedSection);
   }, []);
   const fetchSection = useSectionAPI("fetch_section", showSection);
@@ -46,9 +53,10 @@ export default function SectionPage({ id }: Props): React.ReactNode {
       return;
     }
     let current = true;
-    loaded.current = false;
+    wantedId.current = id;
+    shownId.current = null;
     fetchSection({ section_id: id }).then(() => {
-      if (current && !loaded.current) {
+      if (current && shownId.current !== id) {
         setFailedId(id);
       }
     });
@@ -64,8 +72,7 @@ export default function SectionPage({ id }: Props): React.ReactNode {
   if (failedId === id) {
     return (
       <Container className="my-4">
-        <h1 className="h3">Couldn&apos;t open section #{id}</h1>
-        <p>The message above says why.</p>
+        <h1 className="h3">Couldn&apos;t open section</h1>
         <Link to="/" className="btn btn-primary">
           Back to course home
         </Link>

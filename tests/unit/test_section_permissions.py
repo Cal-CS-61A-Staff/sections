@@ -60,6 +60,18 @@ class SectionEditorTests(CourseTestCase):
                     "message": f"Section #{section_id} doesn't exist in this course. It may have been deleted.",
                 })
 
+    def test_only_whole_number_ids_name_a_section(self):
+        # int() would read 12.9 as section 12 and true as section 1, and fail on Infinity.
+        section = int(self.section_id)
+        for body in (f'{{"section_id": {section}.9}}', '{"section_id": true}', '{"section_id": Infinity}',
+                     f'{{"section_id": " {section}"}}', f'{{"section_id": "{section}.0"}}'):
+            with self.subTest(body=body):
+                response = self.post(f"/offerings/{CS61A}/api/fetch_section", data=body,
+                                     content_type="application/json")
+                self.assertEqual(response.status_code, 200)
+                self.assertFalse(response.get_json()["success"])
+        self.assertTrue(self.api("fetch_section", section_id=section).get_json()["success"])
+
     def test_the_sections_ta_can_edit_it(self):
         self.sign_in(db.session.get(User, self.other.id))
         for method, args in self.edits():
