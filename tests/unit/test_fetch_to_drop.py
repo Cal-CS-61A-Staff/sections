@@ -19,9 +19,9 @@ class FetchToDropTests(CourseTestCase):
         db.session.add(self.tutoring)
         db.session.commit()
 
-    def student(self, email, *sections):
+    def student(self, email, *sections, is_staff=False):
         student = User(email=email, name=email)
-        student.set_role("cs61a", is_staff=False)
+        student.set_role("cs61a", is_staff=is_staff)
         student.sections.extend(sections)
         db.session.add(student)
         db.session.commit()
@@ -70,4 +70,26 @@ class FetchToDropTests(CourseTestCase):
         known.sections.append(data8_tutoring)
         db.session.commit()
         self.record(known, data8_tutoring, ABSENT)
+        self.assertEqual(self.to_drop(), "")
+
+    def test_adds_up_across_tutoring_sections_in_the_course(self):
+        second = tutoring("cs61a")
+        db.session.add(second)
+        student = self.student("split@test", self.tutoring, second)
+        # 2 excused absences in each section make 4 for the course.
+        self.record(student, self.tutoring, EXCUSED, EXCUSED)
+        self.record(student, second, EXCUSED, EXCUSED)
+        self.assertEqual(self.to_drop(), "split@test")
+
+    def test_counts_each_session_once(self):
+        student = self.student("twice@test", self.tutoring)
+        self.record(student, self.tutoring, EXCUSED, EXCUSED)
+        # The same session recorded again (e.g. a retried save) is still one absence.
+        session = Session.query.filter_by(section=self.tutoring).first()
+        db.session.add(Attendance(course="cs61a", status=EXCUSED, session=session, student=student))
+        db.session.commit()
+        self.assertEqual(self.to_drop(), "")
+
+    def test_leaves_staff_out(self):
+        self.record(self.student("tutor@test", self.tutoring, is_staff=True), self.tutoring, ABSENT)
         self.assertEqual(self.to_drop(), "")

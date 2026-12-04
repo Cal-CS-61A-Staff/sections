@@ -161,7 +161,8 @@ FLOATING_TYPES = {"Lab", "Discussion"}
 FLOATING = "Floating"
 STUDENT_SEARCH_LIMIT = 25
 # fetch_to_drop lists students with this many unexcused absences, or this many
-# excused ones, in their tutoring section. The Admin page describes the same rule.
+# excused ones, added up across the tutoring sections they're in for the course.
+# The Admin page describes the same rule.
 TUTORING_ABSENCES_TO_DROP = 1
 TUTORING_EXCUSED_TO_DROP = 3
 
@@ -1291,11 +1292,13 @@ def create_state_client(app: flask.Flask):
     def fetch_to_drop():
         """The emails of students to drop from tutoring, comma-separated: those
         with TUTORING_ABSENCES_TO_DROP unexcused absences, or
-        TUTORING_EXCUSED_TO_DROP excused ones, in a tutoring section they're
-        in now."""
+        TUTORING_EXCUSED_TO_DROP excused ones, added up across this course's
+        tutoring sections they're in now. Each session counts once, even if it
+        has more than one attendance row for the student."""
         course = get_course()
         counts = (
-            db.session.query(Attendance.student_id, Attendance.status, func.count())
+            db.session.query(Attendance.student_id, Attendance.status,
+                             func.count(func.distinct(Attendance.session_id)))
             .join(Session, Session.id == Attendance.session_id)
             .join(Section, Section.id == Session.section_id)
             # Only sections the student is still in, not tutoring they've left.
