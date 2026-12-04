@@ -85,7 +85,8 @@ def client_address() -> str:
 
 
 class FailureLimiter:
-    """Counts failed key attempts per client in a sliding window.
+    """Counts failed attempts per client (e.g. API keys by address, or
+    enrollment codes by student) in a sliding window.
 
     Only clients with failures still in the window are kept, in the order of
     their latest failure, so expired clients are always at the front and each
