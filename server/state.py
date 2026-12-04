@@ -44,12 +44,6 @@ from server.models import (
     with_email,
 )
 
-FIRST_WEEK_START = datetime(year=2022, month=6, day=27).timestamp()
-ONE_WEEK = 60 * 60 * 24 * 7  # number of seconds in a week
-IS_SUMMER = True
-MAX_ABSENCES = 2
-UNASSIGNED = "UNASSIGNED"
-
 
 def staff_required(func):
     @wraps(func)
@@ -166,6 +160,11 @@ SECTION_TYPE_ORDER = {"Lab": 0, "Discussion": 1, "Tutoring": 2}
 FLOATING_TYPES = {"Lab", "Discussion"}
 FLOATING = "Floating"
 STUDENT_SEARCH_LIMIT = 25
+# fetch_to_drop lists students with this many unexcused absences, or this many
+# excused ones, added up across the tutoring sections they're in for the course.
+# The Admin page describes the same rule.
+TUTORING_ABSENCES_TO_DROP = 1
+TUTORING_EXCUSED_TO_DROP = 3
 
 
 def section_day_and_start(section: Section) -> tuple[str, str]:
@@ -239,7 +238,6 @@ def create_state_client(app: flask.Flask):
     def api(handler):
         def wrapped():
             try:
-                #return jsonify({"success": True, "data": handler(**request.json)})
                 result = handler(**request.json)
                 if isinstance(result, Failure):
                     return jsonify({"success": False, "message": str(result)})
@@ -500,24 +498,6 @@ def create_state_client(app: flask.Flask):
             current_user.sections.remove(target_section)
         except:
             raise Failure("Removing student from section failed")
-        db.session.commit()
-        return refresh_state()
-
-    @api
-    @login_required
-    def leave_all_sections():
-        config = get_config()
-        can_change = {
-            "Lab": config.can_students_change_lab,
-            "Discussion": config.can_students_change_disc,
-            "Tutoring": config.can_students_change_tutoring,
-        }
-        course_sections = current_user.sections_in(get_course())
-        if not all(can_change.get(s.name, True) for s in course_sections):
-            raise Failure("Students cannot remove themselves from sections!")
-
-        current_user.sections = [s for s in current_user.sections if s not in course_sections]
-
         db.session.commit()
         return refresh_state()
 
@@ -1310,45 +1290,33 @@ def create_state_client(app: flask.Flask):
     @api
     @admin_required
     def fetch_to_drop():
-        students = ""
+        """The emails of students to drop from tutoring, comma-separated: those
+        with TUTORING_ABSENCES_TO_DROP unexcused absences, or
+        TUTORING_EXCUSED_TO_DROP excused ones, added up across this course's
+        tutoring sections they're in now. Each session counts once, even if it
+        has more than one attendance row for the student."""
         course = get_course()
-        for student in (
-            User.query.filter(set_contains(User.student_offerings, course))
-            .filter(User.sections.any(Section.course == course))
+        counts = (
+            db.session.query(Attendance.student_id, Attendance.status,
+                             func.count(func.distinct(Attendance.session_id)))
+            .join(Session, Session.id == Attendance.session_id)
+            .join(Section, Section.id == Session.section_id)
+            # Only sections the student is still in, not tutoring they've left.
+            .join(user_section, (user_section.c.section_id == Section.id)
+                  & (user_section.c.user_id == Attendance.student_id))
+            .filter(Section.course == course, Section.name == "Tutoring",
+                    Attendance.status.in_([AttendanceStatus.absent, AttendanceStatus.excused]))
+            .group_by(Attendance.student_id, Attendance.status)
             .all()
-        ):
-            tutoring_section = None
-            absences = []
-            excused = []
-            if student:
-                for section in student.sections_in(course):
-                    if section.name == 'Tutoring':
-                        tutoring_section = section
-            if tutoring_section:
-                excused = (Attendance.query.join(Attendance.session)
-                .filter(
-                    Attendance.student_id == student.id,
-                    Attendance.status == AttendanceStatus.excused,
-                    Session.section_id == tutoring_section.id
-                )
-                .options(joinedload(Attendance.session))
-                .all()
-                )
-            if tutoring_section:
-                absences = (Attendance.query.join(Attendance.session)
-                .filter(
-                    Attendance.student_id == student.id,
-                    Attendance.status == AttendanceStatus.absent,
-                    Session.section_id == tutoring_section.id
-                )
-                .options(joinedload(Attendance.session))
-                .all()
-                )
-            if (len(absences) >= 1 or len(excused) >= 3):
-                students += student.email + ", "
+        )
+        thresholds = {AttendanceStatus.absent: TUTORING_ABSENCES_TO_DROP,
+                      AttendanceStatus.excused: TUTORING_EXCUSED_TO_DROP}
+        to_drop = {student_id for student_id, status, count in counts if count >= thresholds[status]}
+        emails = sorted(email for (email,) in db.session.query(User.email).filter(
+            User.id.in_(to_drop), set_contains(User.student_offerings, course))) if to_drop else []
         return {
             **refresh_state(),
-            "custom": {"students": students[:-2]},
+            "custom": {"students": ", ".join(emails)},
         }
 
     @api
