@@ -430,10 +430,12 @@ def create_state_client(app: flask.Flask):
     @login_required
     def join_section(target_section_id: str, enrollment_code: str = ""):
         target_section_id = int(target_section_id)
-        # check if they can be added to the new section
+        # Locks the section's row until the commit below, so students joining it
+        # at the same moment take turns, and each counts the others who got in
+        # first: otherwise two could both see the last seat free.
         target_section: Section = Section.query.filter_by(
             id=target_section_id, course=get_course()
-        ).one()
+        ).with_for_update(of=Section).one()
 
         # TODO: Really shouldn't be hard coded, but has to be with the code right now
         config = get_config()
@@ -462,7 +464,11 @@ def create_state_client(app: flask.Flask):
             if target_section.name == "Tutoring" and not config.can_students_change_tutoring:
                 raise Failure("Students cannot change their enrolled tutorials!")
 
-        if target_section.capacity <= len(target_section.students):
+        # Counted after the lock is held, not from target_section.students, which
+        # the query above read before it waited for the lock.
+        enrolled = db.session.query(func.count()).select_from(user_section) \
+            .filter(user_section.c.section_id == target_section.id).scalar()
+        if target_section.capacity <= enrolled:
             raise Failure("Target tutorial section is already full.")
         if (
             target_section.needs_enrollment_code
@@ -485,7 +491,7 @@ def create_state_client(app: flask.Flask):
 
         target_section: Section = Section.query.filter_by(
             id=target_section_id, course=get_course()
-        ).one()
+        ).with_for_update(of=Section).one()
 
         # TODO: Really shouldn't be hard coded, but has to be with the code right now
         config = get_config()
