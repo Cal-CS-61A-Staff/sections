@@ -1,4 +1,5 @@
 import csv
+import inspect
 import re
 import time
 from canvasapi.exceptions import Forbidden, InvalidAccessToken, Unauthorized
@@ -236,11 +237,25 @@ def create_state_client(app: flask.Flask):
         if "offering" in g:
             values.setdefault("canvas_course_id", g.offering.canvas_id)
 
+    def check_args(handler, args) -> dict:
+        """``args``, from a request's JSON, if they're ``handler``'s keyword
+        arguments; otherwise abort with a 400 saying what's wrong, rather than
+        fail calling it."""
+        if not isinstance(args, dict):
+            abort(400, f"Send {handler.__name__}'s arguments as a JSON object.")
+        try:
+            # Follows the decorators (functools.wraps) to the function's own parameters.
+            inspect.signature(handler).bind(**args)
+        except TypeError as error:
+            abort(400, f"Wrong arguments for {handler.__name__}: {error}.")
+        return args
+
     def api(handler):
         def wrapped():
+            args = check_args(handler, request.get_json(silent=True))
             try:
                 #return jsonify({"success": True, "data": handler(**request.json)})
-                result = handler(**request.json)
+                result = handler(**args)
                 if isinstance(result, Failure):
                     return jsonify({"success": False, "message": str(result)})
                 return jsonify({"success": True, "data": result})
@@ -269,6 +284,7 @@ def create_state_client(app: flask.Flask):
             # Act as this user for this request only, without touching the session.
             g._login_user = user
             g.api_key = api_key
+            check_args(handler, args)
             record_use(api_key, user, handler.__name__)
             try:
                 return jsonify({"success": True, "data": handler(**args)})
@@ -435,35 +451,25 @@ def create_state_client(app: flask.Flask):
             id=target_section_id, course=get_course()
         ).one()
 
-        # TODO: Really shouldn't be hard coded, but has to be with the code right now
         config = get_config()
-        if target_section.name == "Discussion" and not config.can_students_join_disc:
-            if any(current_user.sections_in(get_course())):
-                raise Failure("Students cannot change their enrolled discussion!")
-            else:
-                raise Failure("Students cannot add themselves themselves to discussions!")
-        if target_section.name == "Lab" and not config.can_students_join_lab:
-            if any(current_user.sections_in(get_course())):
-                raise Failure("Students cannot change their enrolled lab!")
-            else:
-                raise Failure("Students cannot add themselves themselves to labs!")
-        if target_section.name == "Tutoring" and not config.can_students_join_tutoring:
-            if any(current_user.sections_in(get_course())):
-                raise Failure("Students cannot change their enrolled tutorial!")
-            else:
-                raise Failure("Students cannot add themselves themselves to tutorials!")
-
-        # If student is already enrolled in a section of the same type/name (Lab/Disc/etc)
-        if any(map(lambda section: section.name == target_section.name, current_user.sections_in(get_course()))):
-            if target_section.name == "Discussion" and not config.can_students_change_disc:
-                raise Failure("Students cannot change their enrolled discussion!")
-            if target_section.name == "Lab" and not config.can_students_change_lab:
-                raise Failure("Students cannot change their enrolled lab!")
-            if target_section.name == "Tutoring" and not config.can_students_change_tutoring:
-                raise Failure("Students cannot change their enrolled tutorials!")
+        # Each type's settings, and what to call one and several of its sections.
+        rules = {
+            "Lab": (config.can_students_join_lab, config.can_students_change_lab, "lab", "labs"),
+            "Discussion": (config.can_students_join_disc, config.can_students_change_disc,
+                           "discussion", "discussions"),
+            "Tutoring": (config.can_students_join_tutoring, config.can_students_change_tutoring,
+                         "tutoring section", "tutoring sections"),
+        }
+        can_join, can_change, one, several = rules.get(target_section.name, (True, True, "section", "sections"))
+        # Whether they'd be leaving a section of the same type for this one.
+        changing = any(section.name == target_section.name for section in current_user.sections_in(get_course()))
+        if changing and not (can_join and can_change):
+            raise Failure(f"Students can't change their enrolled {one}.")
+        if not can_join:
+            raise Failure(f"Students can't add themselves to {several}.")
 
         if target_section.capacity <= len(target_section.students):
-            raise Failure("Target tutorial section is already full.")
+            raise Failure(f"This {one} is already full.")
         if (
             target_section.needs_enrollment_code
             and enrollment_code != target_section.enrollment_code
@@ -703,13 +709,18 @@ def create_state_client(app: flask.Flask):
         session_id = int(session_id)
         session = Session.query.filter_by(id=session_id, course=get_course()).one()
         check_can_edit(session.section)
-        status = AttendanceStatus[status]
+        # None clears the students' attendance in the session.
+        if status is not None:
+            try:
+                status = AttendanceStatus[status]
+            except (KeyError, TypeError):
+                raise Failure("Attendance status must be present, excused or absent.")
         for email in parse_emails(students):
             student = offering_member(email=email)
             if student is None:
                 raise Failure(f"Student {email} is not enrolled")
             Attendance.query.filter_by(session_id=session_id, student=student).delete()
-            if student is not None and status is not None:
+            if status is not None:
                 db.session.add(
                     Attendance(
                         status=status,
@@ -742,6 +753,11 @@ def create_state_client(app: flask.Flask):
         unknown = set(kwargs) - CONFIG_SETTINGS
         if unknown:
             raise Failure(f"Unknown setting: {', '.join(sorted(unknown))}")
+        for key, value in kwargs.items():
+            if key.startswith("can_") and not isinstance(value, bool):
+                raise Failure(f"The setting {key} must be true or false.")
+        if "message" in kwargs and not isinstance(kwargs["message"], str):
+            raise Failure("The welcome message must be text.")
         check_fits("The welcome message", kwargs.get("message"), CourseConfig.message)
         if "staff_url" in kwargs:
             kwargs["staff_url"] = clean_url("The staff page URL", kwargs["staff_url"], CourseConfig.staff_url)
@@ -759,6 +775,8 @@ def create_state_client(app: flask.Flask):
             raise Failure("That student is not enrolled in this course")
         section = Section.query.filter_by(id=section_id, course=get_course()).one()
         check_can_edit(section)
+        if section not in student.sections:
+            raise Failure(f"{student.email} isn't in this section.")
         student.sections.remove(section)
         db.session.commit()
         return fetch_section(section_id=section_id)

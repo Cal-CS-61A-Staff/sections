@@ -176,8 +176,15 @@ export default function AdminPage(): React.ReactNode {
     if (students == null) {
       return;
     }
-    navigator.clipboard.writeText(students);
-    pushMessage("Copied");
+    if (students === "") {
+      pushMessage("No students need to be dropped from tutoring.", "info");
+      return;
+    }
+    navigator.clipboard.writeText(students).then(
+      () => pushMessage("Copied the emails of the students to drop from tutoring.", "success"),
+      // e.g. the browser refused access to the clipboard
+      () => pushMessage(`Couldn't copy to the clipboard. The students to drop are: ${students}`)
+    );
   });
   const [resetting, setResetting] = useState(false);
   const resetSections = useAPI("reset_sections");
