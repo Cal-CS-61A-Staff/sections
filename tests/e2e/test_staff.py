@@ -80,9 +80,13 @@ def test_add_missing_session_lists_only_this_terms_weeks(site):
     # the list is the 20 Mondays from August 28, not every week since sections' 2021 base week.
     site.visit(f"{OFFERING}/section/{LAB_ID}", TA)
     site.click("Add Missing Session")
-    items = site.wait(lambda: site.driver.find_elements("css selector", ".modal .list-group-item"))
+    # Wait out the modal's fade-in: until it is visible, Selenium reads each item's text as "".
+    def shown_items():
+        texts = [i.text for i in site.driver.find_elements("css selector", ".modal .list-group-item")]
+        return texts if texts and all(texts) else None
+    items = site.wait(shown_items)
     assert len(items) == 20
-    assert items[0].text.startswith("August 28")
+    assert items[0].startswith("August 28")
 
 
 def test_a_deleted_sections_page_says_so_and_links_home(site):
