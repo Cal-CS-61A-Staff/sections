@@ -210,11 +210,17 @@ def term_slug(start_at: str | None) -> str:
 def term_start(start_at: str | None) -> int | None:
     """The offering's ``start_at`` (ISO 8601, from Canvas) in Unix seconds, or
     None if it's unknown, e.g. for an offering linked from the monorepo that
-    no member has opened the offerings page for since."""
+    no member has opened the offerings page for since. A date or time without
+    a timezone is Berkeley's, not the server's (UTC in the container)."""
     try:
-        return int(datetime.fromisoformat(start_at).timestamp()) if start_at else None
+        start = datetime.fromisoformat(start_at) if start_at else None
     except ValueError:
         return None
+    if start is None:
+        return None
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=ZoneInfo("America/Los_Angeles"))
+    return int(start.timestamp())
 
 
 def export_file_name(name: str) -> str:

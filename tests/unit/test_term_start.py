@@ -9,6 +9,9 @@ class TermStartTests(CourseTestCase):
     def test_parses_canvas_start_dates(self):
         self.assertEqual(term_start("2026-08-19T07:00:00Z"), 1787122800)
         self.assertEqual(term_start("2026-08-19T00:00:00-07:00"), 1787122800)
+        # Without a timezone, Berkeley's (PDT in August), whatever the server's is.
+        self.assertEqual(term_start("2026-08-19T00:00:00"), 1787122800)
+        self.assertEqual(term_start("2026-08-19"), 1787122800)
         for unknown in (None, "", "not a date"):
             with self.subTest(unknown=unknown):
                 self.assertIsNone(term_start(unknown))

@@ -151,7 +151,8 @@ export function nextSessionStartTime(section: Pick<Section, "startTime">, dayOff
 }
 
 // The section's meetings this term that are over (by a day and a half), for
-// adding a session that wasn't started. A term runs from `termStart` for at
+// adding a session that wasn't started. In Berkeley time, so each is labeled
+// with the day the section met there, not the day it was in the browser. A term runs from `termStart` for at
 // most TERM_WEEKS; without a term start, the last TERM_WEEKS.
 export function sessionStartTimes(section: Section, termStart: number | null) {
   const over = moment().subtract(1.5, "days");
@@ -159,7 +160,7 @@ export function sessionStartTimes(section: Section, termStart: number | null) {
   const until = moment.min(over, from.clone().add(TERM_WEEKS, "weeks"));
   const out = [];
   for (const time = meetingOnOrAfter(section, from); time.isBefore(until); time.add(7, "days")) {
-    out.push(time.clone().local());
+    out.push(time.clone());
   }
   return out;
 }
