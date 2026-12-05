@@ -92,6 +92,9 @@ class EnrollmentCodeTests(CourseTestCase):
     def test_the_right_code_clears_earlier_wrong_ones(self):
         self.guess_wrong(LIMIT - 1)
         self.assertTrue(self.join("s3cret")["success"])
+        # Out again, as joining a section you're already in checks no code.
+        db.session.get(Section, self.section_id).students.clear()
+        db.session.commit()
         self.guess_wrong(LIMIT - 1)
         self.assertNotEqual(self.join("wrong")["message"][:9], "Too many ")
 
