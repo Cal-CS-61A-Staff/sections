@@ -1,13 +1,16 @@
 """Joining a section that needs an enrollment code, and the limit on wrong
 codes that keeps a student from guessing one."""
 
-import time
 from unittest.mock import patch
 
 from server.models import Section, User, db
 from tests.unit.support import CourseTestCase
 
 LIMIT, WINDOW = 3, 600
+# The patched clock's start: a whole number, not the real clock, whose values
+# can make started + WINDOW - (started + elapsed) round to a hair over
+# WINDOW - elapsed, so the wait rounds up a minute.
+START = 10_000.0
 
 
 class EnrollmentCodeTests(CourseTestCase):
@@ -67,7 +70,7 @@ class EnrollmentCodeTests(CourseTestCase):
         self.assertTrue(self.enrolled(other_id))
 
     def test_the_limit_wears_off(self):
-        started = time.monotonic()
+        started = START
         with patch("server.api_keys.time.monotonic", return_value=started):
             self.guess_wrong(LIMIT)
             self.assertFalse(self.join("s3cret")["success"])
@@ -99,7 +102,7 @@ class EnrollmentCodeTests(CourseTestCase):
         self.assertNotEqual(self.join("wrong")["message"][:9], "Too many ")
 
     def test_the_wait_counts_from_the_oldest_wrong_code(self):
-        started = time.monotonic()
+        started = START
         with patch("server.api_keys.time.monotonic", return_value=started):
             self.guess_wrong(LIMIT)
         for elapsed, wait in ((WINDOW - 4 * 60, "4 minutes"), (WINDOW - 61, "2 minutes"), (WINDOW - 30, "1 minute ")):
