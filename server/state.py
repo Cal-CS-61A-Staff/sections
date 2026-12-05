@@ -836,7 +836,8 @@ def create_state_client(app: flask.Flask):
         if not roster:
             # More likely a problem in bCourses than a course with no students;
             # syncing would remove everyone.
-            raise Failure("bCourses listed no students in this course, so nothing was changed.")
+            raise Failure(f"bCourses listed no students in this course, so Sections can't {doing}. "
+                          "Nothing was changed.")
         return roster
 
     def sync_bcourses_changes():
@@ -1034,6 +1035,30 @@ def create_state_client(app: flask.Flask):
                     else f". {source_email} still has records outside this course, so it's kept.")
         return {**refresh_state(), "custom": {"message": message}}
 
+    def staff_role(person: User) -> str:
+        """Why ``person``, who is staff here (User.is_staff), isn't a student."""
+        if get_course() in person.staff_offerings:
+            return "is on staff in this course"
+        return "is a Sections admin, with staff access to every course"
+
+    def take_bcourses_email(person: User, email: str):
+        """Give ``person`` (found by bCourses account) their email on bCourses,
+        which differs from the one Sections has, as a sync would. Fails if
+        that email is someone else's that matters here; if it's someone's in
+        another course only, their email updates when they next sign in."""
+        owner = with_email(email)
+        if owner is None:
+            current_app.logger.info("Add Students in %s updated %s to %s", get_course(), person.email, email)
+            person.email = email
+        elif owner.canvas_id is not None:
+            raise Failure(f"bCourses has {email} as the email of {person.email} in Sections, but in Sections "
+                          f"{email} belongs to a different bCourses account, so Sections can't tell who to add. "
+                          "Contact the Sections maintainers.")
+        elif has_course_records(owner, get_course()):
+            raise Failure(f"bCourses has {email} as the email of {person.email} in Sections, but {email} also "
+                          "has records in this course from before they signed in, so they'd be in it twice. "
+                          "Ask a course admin to run Sync bCourses Students, which says how to merge them.")
+
     @api
     @staff_required
     def add_students(emails: str, section_id: str):
@@ -1050,7 +1075,7 @@ def create_state_client(app: flask.Flask):
         for email in emails:
             student = offering_member(email=email)
             if student is not None and student.is_staff:
-                raise Failure(f"{student.email} is on staff in this course, so they can't be added as a student.")
+                raise Failure(f"{student.email} {staff_role(student)}, so they can't be added as a student.")
             if student is None:
                 if roster is None:
                     roster = bcourses_roster("look up students who aren't in Sections yet")
@@ -1063,15 +1088,10 @@ def create_state_client(app: flask.Flask):
                 # Matched by bCourses account, so this may be someone already
                 # here under another email: never turn staff into a student.
                 if student.is_staff:
-                    raise Failure(f"{email} is {student.email} in Sections, who is on staff in this course, "
+                    raise Failure(f"{email} is {student.email} in Sections, who {staff_role(student)}, "
                                   "so they can't be added as a student.")
                 if student.email.lower() != roster_email.lower():
-                    # Their bCourses email changed: update it as a sync would.
-                    owner = with_email(roster_email)
-                    changes = {"updated": [], "conflicts": []}
-                    update_email(student, roster_email, {roster_email.lower(): owner} if owner else {}, changes)
-                    if changes["conflicts"]:
-                        raise Failure(changes["conflicts"][0] + ".")
+                    take_bcourses_email(student, roster_email)
                 if not student.is_member_of(get_course()):
                     student.set_role(get_course(), is_staff=False)
             add_student_helper(student, section)

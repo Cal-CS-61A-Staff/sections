@@ -159,9 +159,47 @@ class AddStudentsTests(CourseTestCase):
         db.session.commit()
         result, _ = self.add_with_roster("known-new@test", [entry("2", "known-new@test")])
         self.assertFalse(result["success"])
-        self.assertIn("in Sections it belongs to bCourses user 9", result["message"])
+        self.assertEqual(result["message"],
+                         "bCourses has known-new@test as the email of known@test in Sections, but in Sections "
+                         "known-new@test belongs to a different bCourses account, so Sections can't tell who "
+                         "to add. Contact the Sections maintainers.")
         self.assertEqual(self.section_emails(), [])
         self.assertEqual(db.session.get(User, self.known_id).email, "known@test")
+
+    def test_a_changed_email_with_records_here_asks_for_a_merge(self):
+        # Added before they signed in, then removed by a sync: their sections stay.
+        other = User(email="known-new@test", name="Other")
+        db.session.add(other)
+        other.sections.append(db.session.get(Section, self.section_id))
+        db.session.commit()
+        result, _ = self.add_with_roster("known-new@test", [entry("2", "known-new@test")])
+        self.assertFalse(result["success"])
+        self.assertIn("Ask a course admin to run Sync bCourses Students", result["message"])
+        self.assertEqual(db.session.get(User, self.known_id).email, "known@test")
+
+    def test_a_changed_email_used_only_in_another_course_still_adds_them(self):
+        other = User(email="known-new@test", name="Other")
+        other.set_role("202", is_staff=False)
+        db.session.add(other)
+        db.session.commit()
+        result, _ = self.add_with_roster("known-new@test", [entry("2", "known-new@test")])
+        self.assertTrue(result["success"], result)
+        # Under the email Sections has; signing in updates it everywhere.
+        self.assertEqual(self.section_emails(), ["known@test"])
+
+    def test_an_empty_roster_says_what_it_stopped(self):
+        result, _ = self.add_with_roster("new@test", [])
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "bCourses listed no students in this course, so Sections can't look "
+                                            "up students who aren't in Sections yet. Nothing was changed.")
+
+    def test_a_sections_admin_isnt_called_staff_of_this_course(self):
+        db.session.add(User(email="boss@test", name="Boss", canvas_id="7", is_global_admin=True))
+        db.session.commit()
+        result = self.add_students("boss@test")
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "boss@test is a Sections admin, with staff access to every course, "
+                                            "so they can't be added as a student.")
 
     def test_saves_the_bcourses_email_without_spaces(self):
         result, _ = self.add_with_roster("new@test", [entry("555", " new@test ")])
