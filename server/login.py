@@ -55,6 +55,10 @@ def start_new_session():
 
 def complete_login(token: dict):
     """Create or update the signed-in User from a Canvas OAuth token response."""
+    # First, so a sign-in that fails (say an email that belongs to another
+    # account) doesn't leave the browser signed in as whoever used it before.
+    # Any token from this browser's previous sign-in is revoked.
+    start_new_session()
     canvas_user_id = str(token["user"]["id"])
     access_token = token["access_token"]
     profile = canvas_service.get_profile(canvas_user_id, access_token)
@@ -89,8 +93,6 @@ def complete_login(token: dict):
     user.canvas_synced_at = int(time.time())
     db.session.commit()
 
-    # Any token from this browser's previous sign-in is revoked.
-    start_new_session()
     # No remember cookie: it holds no time, so it would sign the user back in
     # with roles from their last sign-in for as long as the browser keeps it.
     login_user(user)

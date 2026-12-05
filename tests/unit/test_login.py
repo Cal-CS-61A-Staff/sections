@@ -6,9 +6,9 @@ from unittest.mock import patch
 from flask import session
 from flask_login.utils import encode_cookie
 
-from server.canvas_tokens import current_token
+from server.canvas_tokens import current_token, store_token
 from server.login import DEFAULT_SIGN_IN_MAX_AGE, complete_login
-from server.models import Attendance, AttendanceStatus, Section, Session, User, db
+from server.models import Attendance, AttendanceStatus, CanvasToken, Section, Session, User, db
 from tests.unit.support import CS61A, CourseTestCase, DATA8, canvas_course, lab
 
 
@@ -54,6 +54,32 @@ class LoginTests(CourseTestCase):
             self.assertNotIn("left_from_before", session)
             self.assertEqual(session["_user_id"], self.staff.get_id())
             self.assertEqual(session["after_login"], "/offerings/1/")
+
+    def test_sign_in_revokes_the_previous_sign_ins_canvas_token(self):
+        with self.app.test_request_context():
+            store_token(self.staff, "previous", 3600)
+            with patch("server.login.canvas_service.get_profile",
+                       return_value={"primary_email": "known@test", "short_name": "Known"}), \
+                 patch("server.login.canvas_service.get_user_courses", return_value={}), \
+                 patch("server.canvas_tokens.canvas_service.revoke_token") as revoke:
+                complete_login({"user": {"id": 2}, "access_token": "access"})
+            revoke.assert_called_once_with("previous")
+            self.assertEqual(CanvasToken.query.filter_by(access_token="previous").count(), 0)
+
+    def test_failed_sign_in_signs_out_whoever_was_signed_in(self):
+        with self.app.test_request_context():
+            session["_user_id"] = self.staff.get_id()
+            session["signed_in_at"] = time.time()
+            # Canvas user 99 has the email of "staff" (Canvas user 1): refused.
+            with patch("server.login.canvas_service.get_profile",
+                       return_value={"primary_email": "staff@test", "short_name": "Other"}), \
+                 patch("server.login.canvas_service.get_user_courses", return_value={}), \
+                 self.assertRaises(Exception) as raised:
+                complete_login({"user": {"id": 99}, "access_token": "access"})
+            self.assertEqual(getattr(raised.exception, "code", None), 403)
+            self.assertNotIn("_user_id", session)
+            self.assertNotIn("signed_in_at", session)
+        db.session.rollback()
 
     def test_first_login_claims_the_imported_person_with_that_email(self):
         imported = User(email="tutor@test", name="Imported Name")
