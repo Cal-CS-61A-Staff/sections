@@ -15,6 +15,9 @@ class OfferingsPagesTests(CourseTestCase):
         self.assertIn(f'value="{UNSET_UP}"', page)
         self.assertIn("2026-08 | CS 70 | CS 70 - LEC 001", page)
         self.assertNotIn(f'value="{CS61A}"', page)  # already set up
+        # Choosing nothing importable imports nothing.
+        response = self.post("/offerings/new", data={"offerings": ["999"]}, follow_redirects=True)
+        self.assertIn("No course offering imported.", response.get_data(as_text=True))
         # Only courses the user is staff in can be imported.
         response = self.post("/offerings/new", data={"offerings": [str(UNSET_UP), str(DATA8), "999"]})
         self.assertTrue(response.headers["Location"].endswith("/offerings"))
@@ -133,6 +136,17 @@ class OfferingsPagesTests(CourseTestCase):
         self.assertIn("import it again to restore them", response.get_data(as_text=True))
         self.post("/offerings/new", data={"offerings": [str(UNSET_UP)]})
         self.assertEqual(len(self.api("refresh_state", UNSET_UP).get_json()["data"]["sections"]), 1)
+
+    def test_link_offering_command(self):
+        cli = self.app.test_cli_runner()
+        result = cli.invoke(args=["link-offering", str(UNSET_UP), "cs70", "CS 70"])
+        self.assertIn(f"Linked Canvas course {UNSET_UP} to 'cs70' as CS 70.", result.output)
+        offering = Offering.query.filter_by(canvas_id=UNSET_UP).one()
+        self.assertEqual((offering.key, offering.name, offering.hidden), ("cs70", "CS 70", False))
+        # Neither the Canvas ID nor the key can be linked twice, and too-big IDs don't fit.
+        self.assertIn("already linked", cli.invoke(args=["link-offering", "404", "cs70", "CS 10"]).output)
+        self.assertIsNone(Offering.query.filter_by(canvas_id=404).one_or_none())
+        self.assertIn("too big", cli.invoke(args=["link-offering", "30000002702310", "cs10", "CS 10"]).output)
 
     def test_offerings_without_a_start_date_say_so(self):
         db.session.add(Offering(canvas_id=404, key="404", name="CS 10 - LEC 001", code="CS 10"))
