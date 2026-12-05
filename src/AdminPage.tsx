@@ -313,6 +313,9 @@ export default function AdminPage(): React.ReactNode {
                 It is safe to run any of these steps again. For example, if you want to drop students from sections
                 who have dropped your course, re-run the bCourses sync. You can also add more sections after your
                 initial setup, and assign students in multiple rounds (like if they added the course late).
+                <br />
+                Note that &quot;Import Section Assignments&quot; ignores section
+                capacity.
               </p>
               <p>
                 <Button variant="secondary" onClick={() => setShowSyncBcoursesModal(true)}>

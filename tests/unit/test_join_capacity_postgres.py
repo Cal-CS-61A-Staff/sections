@@ -7,6 +7,7 @@ CI does. They create and drop the app's tables in that database.
 """
 
 import os
+import re
 import threading
 import time
 import unittest
@@ -25,8 +26,9 @@ RACE_WINDOW = 0.5
 
 @unittest.skipUnless(POSTGRES_URL, "set TEST_POSTGRES_URL to run the Postgres tests")
 class ConcurrentJoinTests(CourseTestCase):
-    config = {"SQLALCHEMY_DATABASE_URI": POSTGRES_URL and POSTGRES_URL.replace(
-        "postgresql://", "postgresql+psycopg2://", 1)}
+    # As server/config.py reads DATABASE_URL.
+    config = {"SQLALCHEMY_DATABASE_URI": POSTGRES_URL and re.sub(
+        r"^postgres(ql)?://", "postgresql+psycopg2://", POSTGRES_URL)}
 
     def setUp(self):
         super().setUp()
@@ -40,6 +42,17 @@ class ConcurrentJoinTests(CourseTestCase):
         db.session.commit()
         self.student_ids = [student.id for student in students]
         db.session.remove()
+        self.hung = False
+
+    def tearDown(self):
+        if self.hung:
+            # The hung request still holds its locks, so drop_all would wait on
+            # it forever: end its connection (and any other on this database).
+            db.session.execute(db.text(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
+                " WHERE datname = current_database() AND pid <> pg_backend_pid()"))
+            db.session.commit()
+        super().tearDown()
 
     def at_once(self, requests, slow=()):
         """Post each (user ID, API method, arguments) at the same moment; their
@@ -76,9 +89,8 @@ class ConcurrentJoinTests(CourseTestCase):
                 thread.start()
             for thread in threads:
                 thread.join(timeout=30)
-        # Fail here, not on a None below: a request still running holds the
-        # section's lock, so tearDown's drop_all would wait on it.
-        self.assertFalse(any(thread.is_alive() for thread in threads), "a request hung")
+        self.hung = any(thread.is_alive() for thread in threads)
+        self.assertFalse(self.hung, "a request hung")
         self.assertNotIn(None, responses, "a request failed without a response")
         return responses
 

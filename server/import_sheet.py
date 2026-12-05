@@ -201,7 +201,10 @@ def import_sections(data: Iterator):
     rows_per_key = {key: row_keys.count(key) for key in row_keys}
     matched = set()
     staff_check = StaffCheck()
-    added = updated = 0
+    # First work out every row's section and staff member, which can ask Canvas,
+    # before changing any section: a capacity check locks its section until the
+    # commit below, and students joining it wait for that lock.
+    plan = []
 
     for row_number, (row, key) in enumerate(zip(rows, row_keys), start=2):
         try:
@@ -227,7 +230,20 @@ def import_sections(data: Iterator):
             # only the one with this staff member is the same section.
             candidates = [s for s in candidates if s.staff is not None and s.staff.id == staff.id]
         section = candidates[0] if len(candidates) == 1 else None
+        if section is not None:
+            matched.add(section.id)
+        plan.append((row_number, key, section, capacity, can_self_enroll, staff, tags))
 
+    # In id order, so two imports locking the same sections can't deadlock.
+    for row_number, _, section, capacity, *_ in sorted(
+            (entry for entry in plan if entry[2] is not None), key=lambda entry: entry[2].id):
+        try:
+            check_capacity(section, capacity)
+        except Failure as failure:
+            raise Failure(f"Row {row_number}: {failure}")
+
+    added = updated = 0
+    for row_number, key, section, capacity, can_self_enroll, staff, tags in plan:
         if section is None:
             section_type, start_time, end_time, location = key
             section = Section(
@@ -240,11 +256,6 @@ def import_sections(data: Iterator):
             db.session.add(section)
             added += 1
         else:
-            try:
-                check_capacity(section, capacity)
-            except Failure as failure:
-                raise Failure(f"Row {row_number}: {failure}")
-            matched.add(section.id)
             updated += 1
 
         section.capacity = capacity

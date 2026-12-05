@@ -430,6 +430,15 @@ def create_state_client(app: flask.Flask):
     @login_required
     def join_section(target_section_id: str, enrollment_code: str = ""):
         target_section_id = int(target_section_id)
+        # Joining a section they're already in (a stale page, a retry) changes
+        # nothing. Checked before the lock below, so it isn't held meanwhile.
+        if db.session.query(user_section).join(Section, Section.id == user_section.c.section_id).filter(
+            user_section.c.user_id == current_user.id,
+            Section.id == target_section_id,
+            Section.course == get_course(),
+        ).first():
+            return refresh_state()
+
         # Locks the section's row until the commit below, so students joining it
         # at the same moment take turns, and each counts the others who got in
         # first: otherwise two could both see the last seat free.
@@ -438,12 +447,6 @@ def create_state_client(app: flask.Flask):
         ).with_for_update(of=Section).populate_existing().one()
         # populate_existing: if the section was already loaded, its capacity is
         # re-read as of the lock, e.g. after an admin lowered it meanwhile.
-
-        # Joining a section they're already in (a stale page, a retry) changes nothing.
-        if db.session.query(user_section).filter_by(
-            user_id=current_user.id, section_id=target_section.id
-        ).first():
-            return refresh_state()
 
         # TODO: Really shouldn't be hard coded, but has to be with the code right now
         config = get_config()
