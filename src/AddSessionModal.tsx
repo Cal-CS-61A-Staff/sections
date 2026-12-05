@@ -32,7 +32,7 @@ export default function AddSessionModal({ section, show, onClose }: Props) {
         <ListGroup variant="flush">
           {startTimes.map((startTime) => (
             <ListGroup.Item key={startTime.unix()}>
-              {startTime.format("MMMM D")}{" "}
+              {startTime.format("dddd, MMMM D, YYYY")}{" "}
               <FloatRightDiv>
                 <Button
                   size="sm"

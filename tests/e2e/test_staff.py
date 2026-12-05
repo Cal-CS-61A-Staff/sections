@@ -86,7 +86,7 @@ def test_add_missing_session_lists_only_this_terms_weeks(site):
         return texts if texts and all(texts) else None
     items = site.wait(shown_items)
     assert len(items) == 20
-    assert items[0].startswith("August 28")
+    assert items[0].startswith("Monday, August 28, 2023")
 
 
 def test_a_deleted_sections_page_says_so_and_links_home(site):
