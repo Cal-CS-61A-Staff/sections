@@ -115,6 +115,16 @@ class OfferingsPagesTests(CourseTestCase):
         sections = self.api("refresh_state").get_json()["data"]["sections"]
         self.assertEqual([s["id"] for s in sections], [str(self.section_id)])
 
+        # A maintainer can show it again with link-offering too, e.g. when no one
+        # who can import it is around; a different key is still refused.
+        self.post(f"/offerings/{CS61A}/remove")
+        cli = self.app.test_cli_runner()
+        self.assertIn("already linked", cli.invoke(args=["link-offering", str(CS61A), "other", "CS 61A"]).output)
+        self.assertTrue(Offering.query.filter_by(canvas_id=CS61A).one().hidden)
+        self.assertIn("Showed hidden", cli.invoke(args=["link-offering", str(CS61A), "cs61a", "CS 61A"]).output)
+        self.assertFalse(Offering.query.filter_by(canvas_id=CS61A).one().hidden)
+        self.assertEqual(len(self.api("refresh_state").get_json()["data"]["sections"]), 1)
+
         # A course imported here comes back with its sections by importing it again.
         self.post("/offerings/new", data={"offerings": [str(UNSET_UP)]})
         db.session.add(lab(str(UNSET_UP)))

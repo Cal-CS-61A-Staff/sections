@@ -120,13 +120,20 @@ def create_offering_pages(app: flask.Flask):
     @click.argument("key")
     @click.argument("name")
     def link_offering(canvas_id, key, name):
-        """Set up CANVAS_ID using existing data stored under KEY (e.g. cs61a).
+        """Set up CANVAS_ID using existing data stored under KEY (e.g. cs61a),
+        or show it again if it was hidden under KEY.
 
         NAME is shown until a course member signs in, which fills in the
         course's Canvas name, code and start date.
         """
         if not can_be_offering(canvas_id):
             raise click.ClickException(f"Canvas course {canvas_id}'s ID is too big for Sections.")
+        hidden = Offering.query.filter_by(canvas_id=canvas_id, key=key, hidden=True).one_or_none()
+        if hidden:
+            hidden.hidden = False
+            db.session.commit()
+            click.echo(f"Showed hidden Canvas course {canvas_id} ('{key}') again.")
+            return
         if Offering.query.filter((Offering.canvas_id == canvas_id) | (Offering.key == key)).first():
             raise click.ClickException(f"Canvas course {canvas_id} or key '{key}' is already linked.")
         db.session.add(Offering(canvas_id=canvas_id, key=key, name=name))
