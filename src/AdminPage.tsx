@@ -385,7 +385,7 @@ export default function AdminPage(): React.ReactNode {
               </p>
               <p className="text-muted small">
                 &ldquo;Copy Students To Drop (Tutoring)&rdquo; copies the emails of students who have at least one
-                unexcused absence or 3 excused absences in their tutoring section.
+                unexcused absence or 3 excused absences, added up across their tutoring sections in this course.
               </p>
 
               {currentUser?.isAdmin && (

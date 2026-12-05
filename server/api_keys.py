@@ -85,7 +85,8 @@ def client_address() -> str:
 
 
 class FailureLimiter:
-    """Counts failed key attempts per client in a sliding window.
+    """Counts failed attempts per client (e.g. API keys by address, or
+    enrollment codes by student) in a sliding window.
 
     Only clients with failures still in the window are kept, in the order of
     their latest failure, so expired clients are always at the front and each
@@ -121,6 +122,21 @@ class FailureLimiter:
             self._prune(now)
             self.failures.setdefault(client, deque(maxlen=self.limit)).append(now)
             self.failures.move_to_end(client)
+
+    def seconds_left(self, client: str) -> float:
+        """How long until ``client`` is no longer limited: 0 if it isn't now."""
+        with self.lock:
+            now = time.monotonic()
+            self._prune(now)
+            attempts = self.failures.get(client)
+            if attempts is None or len(attempts) < self.limit:
+                return 0
+            return max(0, attempts[0] + self.window - now)
+
+    def reset(self, client: str):
+        """Forget ``client``'s failures."""
+        with self.lock:
+            self.failures.pop(client, None)
 
 
 def init_api_keys(app: Flask):
