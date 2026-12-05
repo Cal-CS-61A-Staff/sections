@@ -44,12 +44,6 @@ from server.models import (
     with_email,
 )
 
-FIRST_WEEK_START = datetime(year=2022, month=6, day=27).timestamp()
-ONE_WEEK = 60 * 60 * 24 * 7  # number of seconds in a week
-IS_SUMMER = True
-MAX_ABSENCES = 2
-UNASSIGNED = "UNASSIGNED"
-
 
 def staff_required(func):
     @wraps(func)
@@ -202,6 +196,11 @@ SECTION_TYPE_ORDER = {"Lab": 0, "Discussion": 1, "Tutoring": 2}
 FLOATING_TYPES = {"Lab", "Discussion"}
 FLOATING = "Floating"
 STUDENT_SEARCH_LIMIT = 25
+# fetch_to_drop lists students with this many unexcused absences, or this many
+# excused ones, added up across the tutoring sections they're in for the course.
+# The Admin page describes the same rule.
+TUTORING_ABSENCES_TO_DROP = 1
+TUTORING_EXCUSED_TO_DROP = 3
 
 
 def section_day_and_start(section: Section) -> tuple[str, str]:
@@ -244,6 +243,22 @@ def term_slug(start_at: str | None) -> str:
     return season + match.group(2)
 
 
+def term_start(start_at: str | None) -> int | None:
+    """The offering's ``start_at`` (ISO 8601, from Canvas) in Unix seconds, or
+    None if it's unknown, e.g. for an offering linked from the monorepo that
+    no member has opened the offerings page for since. A date or time without
+    a timezone is Berkeley's, not the server's (UTC in the container)."""
+    try:
+        start = datetime.fromisoformat(start_at) if start_at else None
+    except ValueError:
+        return None
+    if start is None:
+        return None
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=ZoneInfo("America/Los_Angeles"))
+    return int(start.timestamp())
+
+
 def export_file_name(name: str) -> str:
     """e.g. "cs61a-fa26-rosters.csv" for CS 61A in Fall 2026: the course code,
     lowercased with anything but letters and digits dropped, then the term, so
@@ -275,7 +290,6 @@ def create_state_client(app: flask.Flask):
     def api(handler):
         def wrapped():
             try:
-                #return jsonify({"success": True, "data": handler(**request.json)})
                 result = handler(**request.json)
                 if isinstance(result, Failure):
                     return jsonify({"success": False, "message": str(result)})
@@ -351,6 +365,7 @@ def create_state_client(app: flask.Flask):
             "sections": [],
             "currentUser": None,
             "course": get_course_name(),
+            "termStart": term_start(g.offering.start_at),
             # Signed out, only what the sign-in page shows.
             "config": {"message": config.message if config else ""},
             "serviceAccountEmail": None,
@@ -439,27 +454,20 @@ def create_state_client(app: flask.Flask):
         Backend API functions calling fetch_section should be
         called using the useSectionAPI hook in frontend.
         """
-        section_id = int(section_id)
-        section = Section.query.filter_by(id=section_id, course=get_course()).first()
-        if not section:
-            return {
-                "id": section_id,
-                "staff": None,
-                "students": [],
-                "enrollmentCount": 0,
-                "description": "",
-                "capacity": -1,
-                "canSelfEnroll": False,
-                "needsEnrollmentCode": False,
-                "tags": "",
-                "enrollmentCode": None,
-
-                "name": "",
-                "startTime": -1,
-                "endTime": -1,
-                "location": "",
-                "callLink": ""
-            }
+        # Any ID that isn't a section of this offering, e.g. one since deleted
+        # or reset, or a mistyped section page URL. Postgres refuses to compare
+        # the 32-bit id column with a bigger number, so those aren't queried.
+        # Only whole numbers count: int() would turn 12.9 into 12 and true into 1.
+        if isinstance(section_id, int) and not isinstance(section_id, bool):
+            number = section_id
+        elif isinstance(section_id, str) and re.fullmatch(r"[0-9]+", section_id):
+            number = int(section_id)
+        else:
+            number = None
+        section = Section.query.filter_by(id=number, course=get_course()).one_or_none() \
+            if number is not None and 0 < number <= 2**31 - 1 else None
+        if section is None:
+            raise Failure(f"Section #{section_id} doesn't exist in this course. It may have been deleted.")
         return section.full_json
 
     @api
@@ -536,24 +544,6 @@ def create_state_client(app: flask.Flask):
             current_user.sections.remove(target_section)
         except:
             raise Failure("Removing student from section failed")
-        db.session.commit()
-        return refresh_state()
-
-    @api
-    @login_required
-    def leave_all_sections():
-        config = get_config()
-        can_change = {
-            "Lab": config.can_students_change_lab,
-            "Discussion": config.can_students_change_disc,
-            "Tutoring": config.can_students_change_tutoring,
-        }
-        course_sections = current_user.sections_in(get_course())
-        if not all(can_change.get(s.name, True) for s in course_sections):
-            raise Failure("Students cannot remove themselves from sections!")
-
-        current_user.sections = [s for s in current_user.sections if s not in course_sections]
-
         db.session.commit()
         return refresh_state()
 
@@ -1350,45 +1340,33 @@ def create_state_client(app: flask.Flask):
     @api
     @admin_required
     def fetch_to_drop():
-        students = ""
+        """The emails of students to drop from tutoring, comma-separated: those
+        with TUTORING_ABSENCES_TO_DROP unexcused absences, or
+        TUTORING_EXCUSED_TO_DROP excused ones, added up across this course's
+        tutoring sections they're in now. Each session counts once, even if it
+        has more than one attendance row for the student."""
         course = get_course()
-        for student in (
-            User.query.filter(set_contains(User.student_offerings, course))
-            .filter(User.sections.any(Section.course == course))
+        counts = (
+            db.session.query(Attendance.student_id, Attendance.status,
+                             func.count(func.distinct(Attendance.session_id)))
+            .join(Session, Session.id == Attendance.session_id)
+            .join(Section, Section.id == Session.section_id)
+            # Only sections the student is still in, not tutoring they've left.
+            .join(user_section, (user_section.c.section_id == Section.id)
+                  & (user_section.c.user_id == Attendance.student_id))
+            .filter(Section.course == course, Section.name == "Tutoring",
+                    Attendance.status.in_([AttendanceStatus.absent, AttendanceStatus.excused]))
+            .group_by(Attendance.student_id, Attendance.status)
             .all()
-        ):
-            tutoring_section = None
-            absences = []
-            excused = []
-            if student:
-                for section in student.sections_in(course):
-                    if section.name == 'Tutoring':
-                        tutoring_section = section
-            if tutoring_section:
-                excused = (Attendance.query.join(Attendance.session)
-                .filter(
-                    Attendance.student_id == student.id,
-                    Attendance.status == AttendanceStatus.excused,
-                    Session.section_id == tutoring_section.id
-                )
-                .options(joinedload(Attendance.session))
-                .all()
-                )
-            if tutoring_section:
-                absences = (Attendance.query.join(Attendance.session)
-                .filter(
-                    Attendance.student_id == student.id,
-                    Attendance.status == AttendanceStatus.absent,
-                    Session.section_id == tutoring_section.id
-                )
-                .options(joinedload(Attendance.session))
-                .all()
-                )
-            if (len(absences) >= 1 or len(excused) >= 3):
-                students += student.email + ", "
+        )
+        thresholds = {AttendanceStatus.absent: TUTORING_ABSENCES_TO_DROP,
+                      AttendanceStatus.excused: TUTORING_EXCUSED_TO_DROP}
+        to_drop = {student_id for student_id, status, count in counts if count >= thresholds[status]}
+        emails = sorted(email for (email,) in db.session.query(User.email).filter(
+            User.id.in_(to_drop), set_contains(User.student_offerings, course))) if to_drop else []
         return {
             **refresh_state(),
-            "custom": {"students": students[:-2]},
+            "custom": {"students": ", ".join(emails)},
         }
 
     @api
