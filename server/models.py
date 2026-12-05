@@ -6,7 +6,7 @@ from urllib.parse import quote
 from flask import g
 from flask_login import UserMixin, current_user
 from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy import literal, types
+from sqlalchemy import false, literal, types
 from sqlalchemy.orm import DeclarativeBase, joinedload
 
 
@@ -561,6 +561,9 @@ class Offering(db.Model):
     code: str = db.Column(db.String(255), nullable=True)
     # ISO 8601 start of the course's term, as in seating.
     start_at: str = db.Column(db.String(255), nullable=True)
+    # Taken off Sections by a course admin. The row stays so the Canvas course
+    # keeps its key: importing it again un-hides it, with its data (#101).
+    hidden: bool = db.Column(db.Boolean, nullable=False, default=False, server_default=false())
 
     @property
     def display_name(self) -> str:
