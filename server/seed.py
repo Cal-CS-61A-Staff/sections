@@ -24,6 +24,10 @@ def seed(canvas_course_id: int):
         section_count = 100
         for i in range(section_count):
             t = datetime(year=2020, month=8, day=20, hour=i % 10, minute=0, second=0, tzinfo=pst)
+            # Note: t.timestamp() is a float (e.g. 1597906800.0), but section times are
+            # Integer columns. SQLite, the development default, stores it anyway;
+            # Postgres (DATABASE_URL set in development) rejects it, so seeding a Postgres
+            # database fails here. Wrap the times in int(), as import_sheet does, to seed one.
 
             discussion_section = Section(
                 course=course,

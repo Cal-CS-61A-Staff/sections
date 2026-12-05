@@ -1,5 +1,6 @@
 import csv
 import hmac
+import inspect
 import math
 import re
 import time
@@ -329,10 +330,35 @@ def create_state_client(app: flask.Flask):
         if "offering" in g:
             values.setdefault("canvas_course_id", g.offering.canvas_id)
 
+    def check_args(handler, args) -> None:
+        """Abort with a 400 saying what's wrong unless ``args`` are
+        ``handler``'s keyword arguments."""
+        try:
+            # Follows the decorators (functools.wraps) to the function's own parameters.
+            inspect.signature(handler).bind(**args)
+        except TypeError as error:
+            abort(400, f"Wrong arguments for {handler.__name__}: {error}.")
+
+    def call_checked(handler, args: dict):
+        """``handler(**args)``, but with a 400 for wrong arguments. They're
+        checked only once its sign-in and staff checks have passed (the
+        decorators pass any arguments through), so a caller who may not use it
+        hears that rather than what its parameters are."""
+        try:
+            return handler(**args)
+        except TypeError:
+            # Wrong arguments fail before the function's body runs; a TypeError
+            # from right arguments is a bug, and stays a server error.
+            check_args(handler, args)
+            raise
+
     def api(handler):
         def wrapped():
+            args = request.get_json(silent=True)
+            if not isinstance(args, dict):
+                abort(400, f"Send {handler.__name__}'s arguments as a JSON object.")
             try:
-                result = handler(**request.json)
+                result = call_checked(handler, args)
                 if isinstance(result, Failure):
                     return jsonify({"success": False, "message": str(result)})
                 return jsonify({"success": True, "data": result})
@@ -351,6 +377,9 @@ def create_state_client(app: flask.Flask):
             email, args = data.get("email"), data.get("args", {})
             if not isinstance(args, dict) or not (email is None or isinstance(email, str)):
                 abort(400, '"args" must be an object, and "email" the email of a course member.')
+            # The key's owner is an admin, so they may see what the arguments
+            # should be; check before syncing their role or recording the use.
+            check_args(handler, args)
 
             # The key's owner is an admin here (authenticate checked), so they
             # can act as anyone in this course, and no one outside it.
@@ -521,35 +550,25 @@ def create_state_client(app: flask.Flask):
             id=target_section_id, course=get_course()
         ).one()
 
-        # TODO: Really shouldn't be hard coded, but has to be with the code right now
         config = get_config()
-        if target_section.name == "Discussion" and not config.can_students_join_disc:
-            if any(current_user.sections_in(get_course())):
-                raise Failure("Students cannot change their enrolled discussion!")
-            else:
-                raise Failure("Students cannot add themselves themselves to discussions!")
-        if target_section.name == "Lab" and not config.can_students_join_lab:
-            if any(current_user.sections_in(get_course())):
-                raise Failure("Students cannot change their enrolled lab!")
-            else:
-                raise Failure("Students cannot add themselves themselves to labs!")
-        if target_section.name == "Tutoring" and not config.can_students_join_tutoring:
-            if any(current_user.sections_in(get_course())):
-                raise Failure("Students cannot change their enrolled tutorial!")
-            else:
-                raise Failure("Students cannot add themselves themselves to tutorials!")
-
-        # If student is already enrolled in a section of the same type/name (Lab/Disc/etc)
-        if any(map(lambda section: section.name == target_section.name, current_user.sections_in(get_course()))):
-            if target_section.name == "Discussion" and not config.can_students_change_disc:
-                raise Failure("Students cannot change their enrolled discussion!")
-            if target_section.name == "Lab" and not config.can_students_change_lab:
-                raise Failure("Students cannot change their enrolled lab!")
-            if target_section.name == "Tutoring" and not config.can_students_change_tutoring:
-                raise Failure("Students cannot change their enrolled tutorials!")
+        # Each type's settings, and what to call one and several of its sections.
+        rules = {
+            "Lab": (config.can_students_join_lab, config.can_students_change_lab, "lab", "labs"),
+            "Discussion": (config.can_students_join_disc, config.can_students_change_disc,
+                           "discussion", "discussions"),
+            "Tutoring": (config.can_students_join_tutoring, config.can_students_change_tutoring,
+                         "tutoring section", "tutoring sections"),
+        }
+        can_join, can_change, one, several = rules.get(target_section.name, (True, True, "section", "sections"))
+        # Whether they'd be leaving a section of the same type for this one.
+        changing = any(section.name == target_section.name for section in current_user.sections_in(get_course()))
+        if changing and not (can_join and can_change):
+            raise Failure(f"Students can't change their enrolled {one}.")
+        if not can_join:
+            raise Failure(f"Students can't add themselves to {several}.")
 
         if target_section.capacity <= len(target_section.students):
-            raise Failure("Target tutorial section is already full.")
+            raise Failure(f"This {one} is already full.")
         # Checked before the code, so the reply doesn't reveal whether a code
         # for a section they can't join is right.
         if not target_section.can_self_enroll:
@@ -770,13 +789,18 @@ def create_state_client(app: flask.Flask):
         session_id = int(session_id)
         session = Session.query.filter_by(id=session_id, course=get_course()).one()
         check_can_edit(session.section)
-        status = AttendanceStatus[status]
+        # None clears the students' attendance in the session.
+        if status is not None:
+            try:
+                status = AttendanceStatus[status]
+            except (KeyError, TypeError):
+                raise Failure("Attendance status must be present, excused or absent.")
         for email in parse_emails(students):
             student = offering_member(email=email)
             if student is None:
                 raise Failure(f"Student {email} is not enrolled")
             Attendance.query.filter_by(session_id=session_id, student=student).delete()
-            if student is not None and status is not None:
+            if status is not None:
                 db.session.add(
                     Attendance(
                         status=status,
@@ -809,6 +833,11 @@ def create_state_client(app: flask.Flask):
         unknown = set(kwargs) - CONFIG_SETTINGS
         if unknown:
             raise Failure(f"Unknown setting: {', '.join(sorted(unknown))}")
+        for key, value in kwargs.items():
+            if key.startswith("can_") and not isinstance(value, bool):
+                raise Failure(f"The setting {key} must be true or false.")
+        if "message" in kwargs and not isinstance(kwargs["message"], str):
+            raise Failure("The welcome message must be text.")
         check_fits("The welcome message", kwargs.get("message"), CourseConfig.message)
         if "staff_url" in kwargs:
             kwargs["staff_url"] = clean_url("The staff page URL", kwargs["staff_url"], CourseConfig.staff_url)
@@ -826,6 +855,8 @@ def create_state_client(app: flask.Flask):
             raise Failure("That student is not enrolled in this course")
         section = Section.query.filter_by(id=section_id, course=get_course()).one()
         check_can_edit(section)
+        if section not in student.sections:
+            raise Failure(f"{student.email} isn't in this section.")
         student.sections.remove(section)
         db.session.commit()
         return fetch_section(section_id=section_id)
