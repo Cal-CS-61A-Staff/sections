@@ -3,8 +3,9 @@ get a message saying what's wrong rather than a server error, and messages
 name what actually stopped the request."""
 
 import time
+from unittest.mock import patch
 
-from server.models import Attendance, AttendanceStatus, CourseConfig, Section, Session, User, db
+from server.models import ApiKey, Attendance, AttendanceStatus, CourseConfig, Section, Session, User, db
 from tests.unit.support import CS61A, CourseTestCase, lab
 
 
@@ -34,10 +35,28 @@ class ArgumentTests(CourseTestCase):
         staff.canvas_synced_at = int(time.time())
         db.session.commit()
         key = self.api("create_api_key", name="Script").get_json()["data"]["key"]
-        response = self.post(f"/offerings/{CS61A}/api/sudo/fetch_section", json={"args": {"nope": 1}},
-                             headers={"Authorization": f"Bearer {key}"})
+        with patch("server.state.sync_offering_role") as sync:
+            response = self.post(f"/offerings/{CS61A}/api/sudo/fetch_section", json={"args": {"nope": 1}},
+                                 headers={"Authorization": f"Bearer {key}"})
         self.assertEqual(response.status_code, 400)
         self.assertIn("Wrong arguments for fetch_section: missing a required argument", response.get_json()["message"])
+        # Refused before syncing the owner's role or counting it as a use.
+        sync.assert_not_called()
+        self.assertIsNone(ApiKey.query.one().last_used_at)
+
+    def test_callers_who_may_not_call_it_arent_told_its_arguments(self):
+        self.sign_in(db.session.get(User, self.known_id))
+        body = self.api("fetch_section", nope=1).get_json()
+        self.assertEqual((body["success"], body["message"]), (False, "Only staff can perform this action"))
+        with self.client.session_transaction() as browser:
+            browser.clear()
+        self.assertEqual(self.api("fetch_section", nope=1).status_code, 401)
+
+    def test_a_type_error_inside_a_handler_is_still_a_server_error(self):
+        with patch("server.state.get_course", side_effect=TypeError("bug")):
+            response = self.api("fetch_section", section_id=str(self.section_id))
+        self.assertEqual(response.status_code, 500)
+        self.assertNotIn("Wrong arguments", response.get_data(as_text=True))
 
     def test_good_arguments_still_work(self):
         self.assertTrue(self.api("fetch_section", section_id=str(self.section_id)).get_json()["success"])

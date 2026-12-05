@@ -182,8 +182,12 @@ export default function AdminPage(): React.ReactNode {
     }
     navigator.clipboard.writeText(students).then(
       () => pushMessage("Copied the emails of the students to drop from tutoring.", "success"),
-      // e.g. the browser refused access to the clipboard
-      () => pushMessage(`Couldn't copy to the clipboard. The students to drop are: ${students}`)
+      // e.g. the browser refused access to the clipboard. A file, as the list
+      // can be hundreds of emails: too long to show in a message.
+      () => {
+        downloadText(students, "students-to-drop.txt");
+        pushMessage("Couldn't copy to the clipboard, so the emails of the students to drop were downloaded instead.");
+      }
     );
   });
   const [resetting, setResetting] = useState(false);

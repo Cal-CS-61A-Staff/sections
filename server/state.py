@@ -330,24 +330,35 @@ def create_state_client(app: flask.Flask):
         if "offering" in g:
             values.setdefault("canvas_course_id", g.offering.canvas_id)
 
-    def check_args(handler, args) -> dict:
-        """``args``, from a request's JSON, if they're ``handler``'s keyword
-        arguments; otherwise abort with a 400 saying what's wrong, rather than
-        fail calling it."""
-        if not isinstance(args, dict):
-            abort(400, f"Send {handler.__name__}'s arguments as a JSON object.")
+    def check_args(handler, args) -> None:
+        """Abort with a 400 saying what's wrong unless ``args`` are
+        ``handler``'s keyword arguments."""
         try:
             # Follows the decorators (functools.wraps) to the function's own parameters.
             inspect.signature(handler).bind(**args)
         except TypeError as error:
             abort(400, f"Wrong arguments for {handler.__name__}: {error}.")
-        return args
+
+    def call_checked(handler, args: dict):
+        """``handler(**args)``, but with a 400 for wrong arguments. They're
+        checked only once its sign-in and staff checks have passed (the
+        decorators pass any arguments through), so a caller who may not use it
+        hears that rather than what its parameters are."""
+        try:
+            return handler(**args)
+        except TypeError:
+            # Wrong arguments fail before the function's body runs; a TypeError
+            # from right arguments is a bug, and stays a server error.
+            check_args(handler, args)
+            raise
 
     def api(handler):
         def wrapped():
-            args = check_args(handler, request.get_json(silent=True))
+            args = request.get_json(silent=True)
+            if not isinstance(args, dict):
+                abort(400, f"Send {handler.__name__}'s arguments as a JSON object.")
             try:
-                result = handler(**args)
+                result = call_checked(handler, args)
                 if isinstance(result, Failure):
                     return jsonify({"success": False, "message": str(result)})
                 return jsonify({"success": True, "data": result})
@@ -366,6 +377,9 @@ def create_state_client(app: flask.Flask):
             email, args = data.get("email"), data.get("args", {})
             if not isinstance(args, dict) or not (email is None or isinstance(email, str)):
                 abort(400, '"args" must be an object, and "email" the email of a course member.')
+            # The key's owner is an admin, so they may see what the arguments
+            # should be; check before syncing their role or recording the use.
+            check_args(handler, args)
 
             # The key's owner is an admin here (authenticate checked), so they
             # can act as anyone in this course, and no one outside it.
@@ -376,7 +390,6 @@ def create_state_client(app: flask.Flask):
             # Act as this user for this request only, without touching the session.
             g._login_user = user
             g.api_key = api_key
-            check_args(handler, args)
             record_use(api_key, user, handler.__name__)
             try:
                 return jsonify({"success": True, "data": handler(**args)})
