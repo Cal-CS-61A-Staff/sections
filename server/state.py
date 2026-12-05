@@ -24,7 +24,7 @@ from server.api_keys import audit_log, authenticate, create_key, init_api_keys, 
 from server.login import sync_offering_role
 from server.course_staff import StaffCheck, can_teach_here
 from server.offering import OFFERING_URL_PREFIX, get_canvas_course_id, get_course, get_course_name, load_offering
-from server.import_sheet import check_capacity, import_sections_from_url, import_enrollment_from_url, parse_capacity
+from server.import_sheet import check_capacity, enrolled_count, import_sections_from_url, import_enrollment_from_url, parse_capacity
 
 from server.models import (
     ApiKey,
@@ -435,7 +435,15 @@ def create_state_client(app: flask.Flask):
         # first: otherwise two could both see the last seat free.
         target_section: Section = Section.query.filter_by(
             id=target_section_id, course=get_course()
-        ).with_for_update(of=Section).one()
+        ).with_for_update(of=Section).populate_existing().one()
+        # populate_existing: if the section was already loaded, its capacity is
+        # re-read as of the lock, e.g. after an admin lowered it meanwhile.
+
+        # Joining a section they're already in (a stale page, a retry) changes nothing.
+        if db.session.query(user_section).filter_by(
+            user_id=current_user.id, section_id=target_section.id
+        ).first():
+            return refresh_state()
 
         # TODO: Really shouldn't be hard coded, but has to be with the code right now
         config = get_config()
@@ -466,8 +474,7 @@ def create_state_client(app: flask.Flask):
 
         # Counted after the lock is held, not from target_section.students, which
         # the query above read before it waited for the lock.
-        enrolled = db.session.query(func.count()).select_from(user_section) \
-            .filter(user_section.c.section_id == target_section.id).scalar()
+        enrolled = enrolled_count(target_section.id)
         if target_section.capacity <= enrolled:
             raise Failure("Target tutorial section is already full.")
         if (

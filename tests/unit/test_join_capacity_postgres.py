@@ -10,6 +10,7 @@ import os
 import threading
 import time
 import unittest
+from contextlib import ExitStack
 from unittest.mock import patch
 
 from server import state
@@ -40,41 +41,75 @@ class ConcurrentJoinTests(CourseTestCase):
         self.student_ids = [student.id for student in students]
         db.session.remove()
 
-    def join_at_once(self):
-        """Both students join the capacity-1 lab at the same moment; their responses."""
+    def at_once(self, requests, slow=()):
+        """Post each (user ID, API method, arguments) at the same moment; their
+        responses. Each (module, name) in ``slow`` is patched to pause after it
+        runs, between a request's capacity check and its commit."""
         clients = []
-        for user_id in self.student_ids:
+        for user_id, _, _ in requests:
             client = self.app.test_client()
             with client.session_transaction() as browser:
-                browser["_user_id"] = f"user-{user_id}"
+                browser["_user_id"] = f"{User.SESSION_ID_PREFIX}{user_id}"
                 browser["signed_in_at"] = time.time()
             clients.append(client)
 
         start = threading.Barrier(len(clients))
         responses = [None] * len(clients)
-        add = state.add_student_helper
 
-        def slow_add(student, section):
-            time.sleep(RACE_WINDOW)  # between the capacity check and the commit
-            add(student, section)
-
-        def join(n):
+        def post(n):
+            _, method, args = requests[n]
             start.wait()
-            responses[n] = clients[n].post(f"/offerings/{CS61A}/api/join_section",
-                                           json={"target_section_id": str(self.section_id)}).get_json()
+            responses[n] = clients[n].post(f"/offerings/{CS61A}/api/{method}", json=args).get_json()
 
-        with patch.object(state, "add_student_helper", slow_add):
-            threads = [threading.Thread(target=join, args=(n,)) for n in range(len(clients))]
+        def pausing(original):
+            def wrapper(*args, **kwargs):
+                result = original(*args, **kwargs)
+                time.sleep(RACE_WINDOW)
+                return result
+            return wrapper
+
+        with ExitStack() as patches:
+            for module, name in slow:
+                patches.enter_context(patch.object(module, name, pausing(getattr(module, name))))
+            threads = [threading.Thread(target=post, args=(n,), daemon=True) for n in range(len(clients))]
             for thread in threads:
                 thread.start()
             for thread in threads:
                 thread.join(timeout=30)
+        # Fail here, not on a None below: a request still running holds the
+        # section's lock, so tearDown's drop_all would wait on it.
+        self.assertFalse(any(thread.is_alive() for thread in threads), "a request hung")
+        self.assertNotIn(None, responses, "a request failed without a response")
         return responses
 
+    def join(self, user_id):
+        return user_id, "join_section", {"target_section_id": str(self.section_id)}
+
+    def enrolled(self):
+        db.session.remove()
+        return len(db.session.get(Section, self.section_id).students)
+
     def test_only_one_of_two_gets_the_last_seat(self):
-        responses = self.join_at_once()
+        responses = self.at_once([self.join(user_id) for user_id in self.student_ids],
+                                 slow=[(state, "add_student_helper")])
         self.assertEqual(sorted(response["success"] for response in responses), [False, True], responses)
         [refused] = [response for response in responses if not response["success"]]
         self.assertIn("already full", refused["message"])
+        self.assertEqual(self.enrolled(), 1)
+
+    def test_lowering_capacity_while_a_student_joins_keeps_it_within_capacity(self):
+        # Two seats, one taken: the admin lowers it to one as the other student joins.
+        self.make_staff_admin()
+        section = db.session.get(Section, self.section_id)
+        section.capacity = 2
+        section.students.append(db.session.get(User, self.student_ids[0]))
+        db.session.commit()
         db.session.remove()
-        self.assertEqual(len(db.session.get(Section, self.section_id).students), 1)
+        responses = self.at_once(
+            [self.join(self.student_ids[1]),
+             (self.staff_id, "update_section_capacity", {"section_id": str(self.section_id), "capacity": "1"})],
+            slow=[(state, "add_student_helper"), (state, "check_capacity")])
+        self.assertEqual(sorted(response["success"] for response in responses), [False, True], responses)
+        db.session.remove()
+        section = db.session.get(Section, self.section_id)
+        self.assertLessEqual(len(section.students), section.capacity)
