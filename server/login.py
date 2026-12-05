@@ -40,6 +40,19 @@ def sign_in_expired() -> bool:
     return not isinstance(signed_in_at, (int, float)) or time.time() - signed_in_at > max_age
 
 
+def start_new_session():
+    """Empty the session, so nothing from before sign-in or logout carries over
+    (#107). The session is Flask's signed cookie, so there's no session ID to
+    replace: emptying it is the equivalent. Keeps only the page to go back to
+    after signing in. Revokes this browser's Canvas token first, while the
+    session still says which one it is."""
+    discard_token()
+    after_login = session.get(AFTER_LOGIN_KEY)
+    session.clear()
+    if after_login is not None:
+        session[AFTER_LOGIN_KEY] = after_login
+
+
 def complete_login(token: dict):
     """Create or update the signed-in User from a Canvas OAuth token response."""
     canvas_user_id = str(token["user"]["id"])
@@ -76,15 +89,15 @@ def complete_login(token: dict):
     user.canvas_synced_at = int(time.time())
     db.session.commit()
 
+    # Any token from this browser's previous sign-in is revoked.
+    start_new_session()
     # No remember cookie: it holds no time, so it would sign the user back in
     # with roles from their last sign-in for as long as the browser keeps it.
     login_user(user)
     session.permanent = True
     session[SIGNED_IN_AT_KEY] = time.time()
     # Keep the short-lived access token, on the server, only for staff, who
-    # need it to look up students; they sign in again when it expires. Any
-    # token from this browser's previous sign-in is revoked.
-    discard_token()
+    # need it to look up students; they sign in again when it expires.
     if user.is_global_admin or any(c["is_staff"] for c in courses.values()):
         store_token(user, access_token, token.get("expires_in", 3600))
 
@@ -188,7 +201,9 @@ def create_login_client(app: flask.Flask):
     # A POST, so the cross-origin check covers it and other sites can't sign users out.
     @app.route("/logout/", methods=["POST"])
     def logout():
-        session.pop(SIGNED_IN_AT_KEY, None)
-        discard_token()
+        start_new_session()
+        session.pop(AFTER_LOGIN_KEY, None)
+        # After emptying the session: logout_user marks a remember cookie left
+        # in the browser for deletion, in the session.
         logout_user()
         return redirect(url_for("index"))

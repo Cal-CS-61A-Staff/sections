@@ -40,6 +40,21 @@ class LoginTests(CourseTestCase):
                 self.assertEqual(session["_user_id"], self.staff.get_id())
                 self.assertEqual(db.session.get(User, self.staff_id).canvas_courses, courses)
 
+    def test_sign_in_starts_a_new_session(self):
+        # Nothing from the browser's earlier session carries over (#107), except
+        # the page to go back to.
+        with self.app.test_request_context():
+            session["_user_id"] = "someone else"
+            session["left_from_before"] = "x"
+            session["after_login"] = "/offerings/1/"
+            with patch("server.login.canvas_service.get_profile",
+                       return_value={"primary_email": "staff@test", "short_name": "Staff"}), \
+                 patch("server.login.canvas_service.get_user_courses", return_value={}):
+                complete_login({"user": {"id": 1}, "access_token": "access"})
+            self.assertNotIn("left_from_before", session)
+            self.assertEqual(session["_user_id"], self.staff.get_id())
+            self.assertEqual(session["after_login"], "/offerings/1/")
+
     def test_first_login_claims_the_imported_person_with_that_email(self):
         imported = User(email="tutor@test", name="Imported Name")
         imported.set_role("cs61a", is_staff=True)
@@ -184,6 +199,22 @@ class LoginTests(CourseTestCase):
         response = self.post("/logout/", headers={"Sec-Fetch-Site": "same-origin", "Origin": "http://localhost"})
         self.assertEqual(response.status_code, 302)
         self.assertIsNone(self.signed_in_user_id())
+
+    def test_logging_out_empties_the_session(self):
+        with self.client.session_transaction() as browser:
+            browser["left_from_before"] = "x"
+            browser["after_login"] = "/offerings/1/"
+        self.post("/logout/", headers={"Sec-Fetch-Site": "same-origin", "Origin": "http://localhost"})
+        with self.client.session_transaction() as browser:
+            self.assertEqual(dict(browser), {})
+
+    def test_logging_out_still_deletes_an_old_remember_cookie(self):
+        with self.app.test_request_context():
+            self.client.set_cookie("remember_token", encode_cookie(self.staff.get_id()))
+        response = self.post("/logout/", headers={"Sec-Fetch-Site": "same-origin", "Origin": "http://localhost"})
+        deleted = [cookie for cookie in response.headers.getlist("Set-Cookie")
+                   if cookie.startswith("remember_token=;")]
+        self.assertEqual(len(deleted), 1)
 
     def test_sign_ins_expire_so_roles_are_refreshed_from_canvas(self):
         self.assertEqual(self.api("refresh_state").get_json()["data"]["currentUser"]["id"], self.staff_id)
