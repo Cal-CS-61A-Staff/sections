@@ -133,14 +133,3 @@ def get_roster(access_token: str) -> list[dict]:
         for user in _course_users(course, enrollment_type=["student"], enrollment_state=["active", "invited"],
                                   include=["email"], per_page=100)
     ]
-
-
-def get_student_from_email(email: str, access_token: str):
-    """``(canvas user id, name)`` of the student in the current course with
-    login ``email``, or None. The name is their display name, as at login."""
-    course = _client(access_token).get_course(get_canvas_course_id())
-    for enrollment in course.get_enrollments(type=["StudentEnrollment"]):
-        user = enrollment.user
-        if user["login_id"] == email:
-            return str(user["id"]), user.get("short_name") or user["name"]
-    return None

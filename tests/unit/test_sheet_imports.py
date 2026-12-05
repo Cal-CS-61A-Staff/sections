@@ -71,7 +71,7 @@ class SheetImportsTests(CourseTestCase):
         room_a_id = room_a.id
 
         # A new TA, a bigger room, and a new section.
-        rows[0] = ["new@test", "New TA", "40", "Room A", "M", "10:00a", "11:00a", "Scholars", "FALSE", "Lab"]
+        rows[0] = ["new@test", "New TA", "40", "Room A", "M", "10:00a", "11:00a", " Scholars, ", "FALSE", "Lab"]
         rows.append(["staff@test", "Staff", "30", "Room C", "T", "10:00a", "11:00a", "", "TRUE", "Lab"])
         self.assertEqual(self.import_cs61a_sections(*rows), (1, 2))
         self.assertEqual(Section.query.filter_by(course="cs61a", location="Room A").count(), 1)
@@ -269,6 +269,38 @@ class SheetImportStaffTests(CourseTestCase):
         for email in ("brand-new@test", "other-course@test"):
             self.assertIn("cs61a", User.query.filter_by(email=email).one().staff_offerings)
         self.assertIn(str(DATA8), db.session.get(User, other_id).staff_offerings)
+
+    def test_blank_or_malformed_emails_are_refused(self):
+        # Before, a blank Email made a staff member whose email was "".
+        for email, message in (("", "Email is blank."), ("   ", "Email is blank."),
+                               ("Oski Bear", "Email 'Oski Bear' isn't an email address.")):
+            with self.subTest(email=email):
+                self.assert_refused(email, message)
+        self.assertEqual(User.query.filter(~User.email.contains("@")).count(), 0)
+
+    def test_spaces_around_emails_are_dropped(self):
+        self.assertEqual(self.import_cs61a_sections(self.lab_row("  brand-new@test ")), (1, 0))
+        self.assertIn("cs61a", User.query.filter_by(email="brand-new@test").one().staff_offerings)
+
+    def test_enrollment_emails_cant_be_blank(self):
+        section = db.session.get(Section, self.section_id)
+        section.start_time = parse_time_string("M", "10:00a")
+        db.session.commit()
+        for student, staff, message in (("", "staff@test", "Student Email is blank."),
+                                        ("new-student@test", " ", "Staff Email is blank."),
+                                        ("New Student", "staff@test",
+                                         "Student Email 'New Student' isn't an email address.")):
+            with self.subTest(student=student, staff=staff), \
+                    self.assertRaisesRegex(Failure, "^Row 2: " + re.escape(message)):
+                with self.app.test_request_context():
+                    g.offering = Offering.query.filter_by(canvas_id=CS61A).one()
+                    import_enrollment(iter([
+                        ["Student Email", "Student Name", "Staff Email", "Location", "Day", "Start", "Type"],
+                        [student, "New", staff, "Room", "M", "10:00a", "Lab"],
+                    ]))
+            db.session.remove()
+        self.assertEqual(User.query.filter(~User.email.contains("@")).count(), 0)
+        self.assertEqual(db.session.get(Section, self.section_id).students, [])
 
     def test_enrollment_staff_email_must_be_on_staff(self):
         for email in ("known@test", "nobody@test"):  # a student, and someone not in the course

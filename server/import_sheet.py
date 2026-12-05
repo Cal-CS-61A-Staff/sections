@@ -61,6 +61,18 @@ def parse_time_string(day, time, label="Time"):
     ).timestamp())
 
 
+def row_email(row: list, index: int, label: str, row_number: int) -> str:
+    """The email in a row's ``label`` column, without surrounding spaces.
+    Fails, naming the row, if it's blank or isn't an email address: either
+    would otherwise make someone with that "email" a TA or student here."""
+    email = row[index].strip()
+    if not email:
+        raise Failure(f"Row {row_number}: {label} is blank.")
+    if "@" not in email:
+        raise Failure(f"Row {row_number}: {label} '{email}' isn't an email address.")
+    return email
+
+
 def section_staff(email: str, name: str, row_number: int, staff_check: StaffCheck) -> User:
     """The staff member a row of the Sections sheet assigns its section to."""
     user = with_email(email)
@@ -197,7 +209,7 @@ def import_sections(data: Iterator):
             check_fits("Tags", row[header.tags_index], Section.tag_string)
         except Failure as failure:
             raise Failure(f"Row {row_number}: {failure}")
-        email = row[header.email_index]
+        email = row_email(row, header.email_index, "Email", row_number)
         name = row[header.name_index]
         capacity = parse_capacity(row[header.capacity_index])
         tags = row[header.tags_index]
@@ -261,9 +273,9 @@ def import_enrollment(data: Iterator):
     staff_check = StaffCheck()
 
     for row_number, row in enumerate(data, start=2):
-        student_email = row[header.student_email_index]
+        student_email = row_email(row, header.student_email_index, "Student Email", row_number)
         student_name = row[header.student_name_index]
-        staff_email = row[header.staff_email_index]
+        staff_email = row_email(row, header.staff_email_index, "Staff Email", row_number)
         location = row[header.location_index]
         try:
             start_time = parse_time_string(row[header.day_index], row[header.start_index], "Start time")
