@@ -16,8 +16,11 @@ def seed(canvas_course_id: int):
         return
     with app.app_context():
         upgrade()
-        if Offering.query.filter_by(canvas_id=canvas_course_id).one_or_none() is None:
+        offering = Offering.query.filter_by(canvas_id=canvas_course_id).one_or_none()
+        if offering is None:
             db.session.add(Offering(canvas_id=canvas_course_id, key=str(canvas_course_id), name="Demo 101"))
+        else:
+            offering.hidden = False
         course = str(canvas_course_id)
         pst = ZoneInfo("US/Pacific")
         discussions, labs = [], []
