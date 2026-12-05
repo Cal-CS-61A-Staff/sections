@@ -95,6 +95,9 @@ def load_config(app: flask.Flask):
         # Proxies in front of Cloud Run, so failed API key attempts are counted per client (api_keys.py).
         TRUSTED_PROXY_HOPS=_trusted_proxy_hops(),
         PERMANENT_SESSION_LIFETIME=7200,
+        # The __Host- prefix makes browsers accept the cookie only from this site, over https, for
+        # every path (#107). Development runs over http, where browsers refuse such a cookie.
+        SESSION_COOKIE_NAME="session" if is_dev else "__Host-session",
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SECURE=not is_dev,
         SESSION_COOKIE_SAMESITE="Lax",
