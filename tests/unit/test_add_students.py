@@ -120,3 +120,35 @@ class AddStudentsTests(CourseTestCase):
         self.assertFalse(result["success"])
         self.assertEqual(result["message"],
                          "staff@test is on staff in this course, so they can't be added as a student.")
+
+    def test_staff_found_by_bcourses_account_arent_made_students(self):
+        # On staff as staff@test, but on bCourses as a student with another email.
+        result, _ = self.add_with_roster("tutor@test", [entry("1", "tutor@test")])
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "tutor@test is staff@test in Sections, who is on staff in this "
+                                            "course, so they can't be added as a student.")
+        db.session.remove()
+        staff = db.session.get(User, self.staff_id)
+        self.assertEqual((staff.email, staff.staff_offerings, staff.student_offerings), ("staff@test", {"cs61a"}, set()))
+        self.assertEqual(self.section_emails(), [])
+
+    def test_a_student_whose_bcourses_email_changed_gets_the_new_one(self):
+        result, _ = self.add_with_roster("known-new@test", [entry("2", "known-new@test")])
+        self.assertTrue(result["success"], result)
+        self.assertEqual(self.section_emails(), ["known-new@test"])
+        self.assertEqual(db.session.get(User, self.known_id).email, "known-new@test")
+        self.assertEqual(User.query.count(), 2)
+
+    def test_a_changed_email_someone_else_has_adds_no_one(self):
+        db.session.add(User(email="known-new@test", name="Other", canvas_id="9"))
+        db.session.commit()
+        result, _ = self.add_with_roster("known-new@test", [entry("2", "known-new@test")])
+        self.assertFalse(result["success"])
+        self.assertIn("in Sections it belongs to bCourses user 9", result["message"])
+        self.assertEqual(self.section_emails(), [])
+        self.assertEqual(db.session.get(User, self.known_id).email, "known@test")
+
+    def test_saves_the_bcourses_email_without_spaces(self):
+        result, _ = self.add_with_roster("new@test", [entry("555", " new@test ")])
+        self.assertTrue(result["success"], result)
+        self.assertEqual(self.section_emails(), ["new@test"])

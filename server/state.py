@@ -1049,8 +1049,22 @@ def create_state_client(app: flask.Flask):
                 if found is None:
                     raise Failure(f"No student in this course on bCourses has the email {email}.")
                 # Their email as bCourses has it, as a sync or their sign-in would save it.
-                student = find_or_add_person(found["email"], found["name"], canvas_id=found["canvas_id"])
-                student.set_role(get_course(), is_staff=False)
+                roster_email = found["email"].strip()
+                student = find_or_add_person(roster_email, found["name"], canvas_id=found["canvas_id"])
+                # Matched by bCourses account, so this may be someone already
+                # here under another email: never turn staff into a student.
+                if student.is_staff:
+                    raise Failure(f"{email} is {student.email} in Sections, who is on staff in this course, "
+                                  "so they can't be added as a student.")
+                if student.email.lower() != roster_email.lower():
+                    # Their bCourses email changed: update it as a sync would.
+                    owner = with_email(roster_email)
+                    changes = {"updated": [], "conflicts": []}
+                    update_email(student, roster_email, {roster_email.lower(): owner} if owner else {}, changes)
+                    if changes["conflicts"]:
+                        raise Failure(changes["conflicts"][0] + ".")
+                if not student.is_member_of(get_course()):
+                    student.set_role(get_course(), is_staff=False)
             add_student_helper(student, section)
         db.session.commit()
         return fetch_section(section_id=section_id)
