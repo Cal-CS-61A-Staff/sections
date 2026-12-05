@@ -1,5 +1,6 @@
 import csv
 import hmac
+import math
 import re
 import time
 from canvasapi.exceptions import Forbidden, InvalidAccessToken, Unauthorized
@@ -153,15 +154,20 @@ ENROLLMENT_CODE_FAILURE_WINDOW = 15 * 60
 def check_enrollment_code(section: Section, code) -> None:
     """Fail unless ``code`` is ``section``'s enrollment code and the current
     user hasn't tried too many wrong ones in its course lately. A blank code
-    isn't counted against them: it's a student who didn't type one, not a guess."""
+    isn't counted against them: it's a student who didn't type one, not a guess.
+    The right code clears their earlier wrong ones."""
     limiter = current_app.extensions["enrollment_code_failures"]
     student = f"{section.course}:{current_user.id}"
     if limiter.is_limited(student):
-        minutes = round(limiter.window / 60)
-        raise Failure(f"Too many wrong enrollment codes. Wait {minutes} minutes and try again, "
-                      "or ask your TA for the code.")
+        minutes = max(1, math.ceil(limiter.seconds_left(student) / 60))
+        raise Failure(f"Too many wrong enrollment codes. Wait {minutes} minute{'' if minutes == 1 else 's'} "
+                      "and try again, or ask your TA for the code.")
+    # Spaces around a code are ignored, since they're easy to paste by mistake.
     # Compared in constant time, so response times don't hint at a code's characters.
-    if isinstance(code, str) and hmac.compare_digest(code.encode(), section.enrollment_code.encode()):
+    if isinstance(code, str) and hmac.compare_digest(code.strip().encode(),
+                                                     section.enrollment_code.strip().encode()):
+        # Earlier mistypes shouldn't count against their next code in this course.
+        limiter.reset(student)
         return
     if isinstance(code, str) and code.strip():
         limiter.record(student)
@@ -544,10 +550,12 @@ def create_state_client(app: flask.Flask):
 
         if target_section.capacity <= len(target_section.students):
             raise Failure("Target tutorial section is already full.")
-        if target_section.needs_enrollment_code:
-            check_enrollment_code(target_section, enrollment_code)
+        # Checked before the code, so the reply doesn't reveal whether a code
+        # for a section they can't join is right.
         if not target_section.can_self_enroll:
             raise Failure("Cannot self-join this section.")
+        if target_section.needs_enrollment_code:
+            check_enrollment_code(target_section, enrollment_code)
         # remove them from *all* old_sections for now
 
         add_student_helper(current_user, target_section)

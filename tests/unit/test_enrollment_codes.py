@@ -84,3 +84,30 @@ class EnrollmentCodeTests(CourseTestCase):
         for code in (None, 123, ["s3cret"]):
             with self.subTest(code=code):
                 self.assertEqual(self.join(code)["message"], "Invalid enrollment code; cannot join section.")
+
+    def test_spaces_around_the_code_are_ignored(self):
+        self.assertTrue(self.join("  s3cret\n")["success"])
+        self.assertTrue(self.enrolled())
+
+    def test_the_right_code_clears_earlier_wrong_ones(self):
+        self.guess_wrong(LIMIT - 1)
+        self.assertTrue(self.join("s3cret")["success"])
+        self.guess_wrong(LIMIT - 1)
+        self.assertNotEqual(self.join("wrong")["message"][:9], "Too many ")
+
+    def test_the_wait_counts_from_the_oldest_wrong_code(self):
+        started = time.monotonic()
+        with patch("server.api_keys.time.monotonic", return_value=started):
+            self.guess_wrong(LIMIT)
+        for elapsed, wait in ((WINDOW - 4 * 60, "4 minutes"), (WINDOW - 61, "2 minutes"), (WINDOW - 30, "1 minute ")):
+            with self.subTest(elapsed=elapsed), patch("server.api_keys.time.monotonic", return_value=started + elapsed):
+                self.assertIn(f"Wait {wait}", self.join("s3cret")["message"])
+
+    def test_a_section_without_self_join_doesnt_reveal_its_code(self):
+        db.session.get(Section, self.section_id).can_self_enroll = False
+        db.session.commit()
+        for code in ("s3cret", "wrong", "wrong", "wrong", "wrong"):
+            self.assertEqual(self.join(code)["message"], "Cannot self-join this section.")
+        db.session.get(Section, self.section_id).can_self_enroll = True
+        db.session.commit()
+        self.assertTrue(self.join("s3cret")["success"])  # those guesses didn't count

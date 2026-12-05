@@ -123,6 +123,21 @@ class FailureLimiter:
             self.failures.setdefault(client, deque(maxlen=self.limit)).append(now)
             self.failures.move_to_end(client)
 
+    def seconds_left(self, client: str) -> float:
+        """How long until ``client`` is no longer limited: 0 if it isn't now."""
+        with self.lock:
+            now = time.monotonic()
+            self._prune(now)
+            attempts = self.failures.get(client)
+            if attempts is None or len(attempts) < self.limit:
+                return 0
+            return max(0, attempts[0] + self.window - now)
+
+    def reset(self, client: str):
+        """Forget ``client``'s failures."""
+        with self.lock:
+            self.failures.pop(client, None)
+
 
 def init_api_keys(app: Flask):
     app.extensions["api_key_failures"] = FailureLimiter(
