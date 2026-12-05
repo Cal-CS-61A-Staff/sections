@@ -95,7 +95,22 @@ class AddStudentsTests(CourseTestCase):
     def test_says_so_when_bcourses_shares_no_emails(self):
         result, _ = self.add_with_roster("new@test", [entry("555", None), entry("556", None)])
         self.assertFalse(result["success"])
-        self.assertIn("doesn't show your account students' emails", result["message"])
+        self.assertIn("doesn't show your account any of this course's students' emails", result["message"])
+
+    def test_says_who_bcourses_hides_the_email_of(self):
+        roster = [entry("555", "a@test"), entry("556", None, "Invited Student")]
+        result, _ = self.add_with_roster("invited@test", roster)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"],
+                         "No student on bCourses shows the email invited@test, but bCourses doesn't show the "
+                         "email of 1 student who hasn't accepted their bCourses invitation yet (Invited Student). If "
+                         "invited@test is one of them, ask them to accept it, then add them again.")
+        self.assertEqual(self.section_emails(), [])
+
+    def test_names_only_the_first_few_students_without_an_email(self):
+        roster = [entry(str(n), None, f"S{n}") for n in range(12)] + [entry("99", "a@test")]
+        result, _ = self.add_with_roster("invited@test", roster)
+        self.assertIn("(S0, S1, S2, S3, S4, S5, S6, S7, S8, S9 and 2 more)", result["message"])
 
     def test_blank_input_matches_no_one(self):
         # Not the students bCourses shares no email for.

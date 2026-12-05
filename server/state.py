@@ -150,16 +150,35 @@ def find_on_roster(roster: list[dict], email: str) -> dict | None:
     email is ``email``, ignoring case, or None if there's none.
 
     Fails rather than guess if several students there have that email, and
-    if bCourses shared no one's email, since then not finding it means nothing."""
+    if bCourses didn't share some students' emails, since then not finding it
+    doesn't mean they aren't there."""
     wanted = email.strip().lower()
     matches = [entry for entry in roster if wanted and (entry["email"] or "").strip().lower() == wanted]
     if len(matches) > 1:
         raise Failure(f"{len(matches)} students in this course on bCourses have the email {email}, so "
                       "Sections can't tell which one to add. Contact the Sections maintainers.")
-    if not matches and not any(entry["email"] for entry in roster):
-        raise Failure(f"bCourses doesn't show your account students' emails, so Sections can't look up "
-                      f"{email} there. A course admin can add new students with Sync bCourses Students.")
-    return matches[0] if matches else None
+    if matches:
+        return matches[0]
+    hidden = [entry["name"] for entry in roster if not (entry["email"] or "").strip()]
+    if not hidden:
+        return None
+    # bCourses hides the email of students who haven't accepted their
+    # invitation, and of every student from some roles.
+    shown = ", ".join(hidden[:NAMES_SHOWN]) + (f" and {len(hidden) - NAMES_SHOWN} more"
+                                               if len(hidden) > NAMES_SHOWN else "")
+    if len(hidden) == len(roster):
+        raise Failure(f"bCourses doesn't show your account any of this course's students' emails, so Sections "
+                      f"can't look up {email} there. If they haven't accepted their bCourses invitation yet, ask "
+                      "them to accept it, then add them again. Otherwise your bCourses role may not see "
+                      "students' emails, so ask someone whose role does to add them.")
+    who = "1 student who hasn't" if len(hidden) == 1 else f"{len(hidden)} students who haven't"
+    raise Failure(f"No student on bCourses shows the email {email}, but bCourses doesn't show the email of "
+                  f"{who} accepted their bCourses invitation yet ({shown}). If {email} is one of them, ask "
+                  "them to accept it, then add them again.")
+
+
+# How many students without an email find_on_roster names.
+NAMES_SHOWN = 10
 
 
 def add_student_helper(student: User, target_section: Section):
@@ -983,8 +1002,8 @@ def create_state_client(app: flask.Flask):
             message += (f" Didn't add {len(skipped)} whose email belongs to a different bCourses account "
                         "in Sections: " + ", ".join(skipped) + ".")
         if no_email:
-            message += (f" Didn't add {len(no_email)} whose email bCourses didn't share: "
-                        + ", ".join(no_email) + ".")
+            message += (f" Didn't add {len(no_email)} whose email bCourses didn't share, usually because "
+                        "they haven't accepted their bCourses invitation yet: " + ", ".join(no_email) + ".")
         return {**refresh_state(), "custom": {"message": message}}
 
     @api
