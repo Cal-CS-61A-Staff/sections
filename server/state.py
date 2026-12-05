@@ -29,7 +29,7 @@ from server.api_keys import (
 from server.login import sync_offering_role
 from server.course_staff import StaffCheck, can_teach_here
 from server.offering import OFFERING_URL_PREFIX, get_canvas_course_id, get_course, get_course_name, load_offering
-from server.import_sheet import check_capacity, import_sections_from_url, import_enrollment_from_url, parse_capacity
+from server.import_sheet import check_capacity, enrolled_count, import_sections_from_url, import_enrollment_from_url, parse_capacity
 
 from server.models import (
     ApiKey,
@@ -545,10 +545,23 @@ def create_state_client(app: flask.Flask):
     @login_required
     def join_section(target_section_id: str, enrollment_code: str = ""):
         target_section_id = int(target_section_id)
-        # check if they can be added to the new section
+        # Joining a section they're already in (a stale page, a retry) changes
+        # nothing. Checked before the lock below, so it isn't held meanwhile.
+        if db.session.query(user_section).join(Section, Section.id == user_section.c.section_id).filter(
+            user_section.c.user_id == current_user.id,
+            Section.id == target_section_id,
+            Section.course == get_course(),
+        ).first():
+            return refresh_state()
+
+        # Locks the section's row until the commit below, so students joining it
+        # at the same moment take turns, and each counts the others who got in
+        # first: otherwise two could both see the last seat free.
         target_section: Section = Section.query.filter_by(
             id=target_section_id, course=get_course()
-        ).one()
+        ).with_for_update(of=Section).populate_existing().one()
+        # populate_existing: if the section was already loaded, its capacity is
+        # re-read as of the lock, e.g. after an admin lowered it meanwhile.
 
         config = get_config()
         # Each type's settings, and what to call one and several of its sections.
@@ -567,7 +580,10 @@ def create_state_client(app: flask.Flask):
         if not can_join:
             raise Failure(f"Students can't add themselves to {several}.")
 
-        if target_section.capacity <= len(target_section.students):
+        # Counted after the lock is held, not from target_section.students, which
+        # the query above read before it waited for the lock.
+        enrolled = enrolled_count(target_section.id)
+        if target_section.capacity <= enrolled:
             raise Failure(f"This {one} is already full.")
         # Checked before the code, so the reply doesn't reveal whether a code
         # for a section they can't join is right.
@@ -589,7 +605,7 @@ def create_state_client(app: flask.Flask):
 
         target_section: Section = Section.query.filter_by(
             id=target_section_id, course=get_course()
-        ).one()
+        ).with_for_update(of=Section).one()
 
         # TODO: Really shouldn't be hard coded, but has to be with the code right now
         config = get_config()

@@ -7,6 +7,7 @@ from typing import List, Iterator
 from zoneinfo import ZoneInfo
 
 from flask import current_app
+from sqlalchemy import func
 
 from server.course_staff import StaffCheck
 from server.offering import get_course
@@ -159,12 +160,24 @@ def parse_capacity(capacity: str) -> int:
     return capacity
 
 
+def enrolled_count(section_id: int) -> int:
+    """How many students are in the section, as the database has it now."""
+    return db.session.query(func.count()).select_from(user_section) \
+        .filter(user_section.c.section_id == section_id).scalar()
+
+
 def check_capacity(section: Section, capacity: int):
-    """Fail if ``section`` already has more students than ``capacity``."""
-    if capacity < len(section.students):
+    """Fail if ``section`` already has more students than ``capacity``.
+
+    Locks the section's row until the caller commits, as join_section does, so
+    a student can't join between this check and the new capacity being saved.
+    """
+    db.session.query(Section.id).filter(Section.id == section.id).with_for_update().one()
+    enrolled = enrolled_count(section.id)  # counted after the lock, not from section.students
+    if capacity < enrolled:
         raise Failure(
             f"Can't set the capacity to {capacity}, "
-            f"because {len(section.students)} students are already enrolled in this section."
+            f"because {enrolled} students are already enrolled in this section."
         )
 
 
@@ -200,7 +213,10 @@ def import_sections(data: Iterator):
     rows_per_key = {key: row_keys.count(key) for key in row_keys}
     matched = set()
     staff_check = StaffCheck()
-    added = updated = 0
+    # First work out every row's section and staff member, which can ask Canvas,
+    # before changing any section: a capacity check locks its section until the
+    # commit below, and students joining it wait for that lock.
+    plan = []
 
     for row_number, (row, key) in enumerate(zip(rows, row_keys), start=2):
         try:
@@ -226,7 +242,20 @@ def import_sections(data: Iterator):
             # only the one with this staff member is the same section.
             candidates = [s for s in candidates if s.staff is not None and s.staff.id == staff.id]
         section = candidates[0] if len(candidates) == 1 else None
+        if section is not None:
+            matched.add(section.id)
+        plan.append((row_number, key, section, capacity, can_self_enroll, staff, tags))
 
+    # In id order, so two imports locking the same sections can't deadlock.
+    for row_number, _, section, capacity, *_ in sorted(
+            (entry for entry in plan if entry[2] is not None), key=lambda entry: entry[2].id):
+        try:
+            check_capacity(section, capacity)
+        except Failure as failure:
+            raise Failure(f"Row {row_number}: {failure}")
+
+    added = updated = 0
+    for row_number, key, section, capacity, can_self_enroll, staff, tags in plan:
         if section is None:
             section_type, start_time, end_time, location = key
             section = Section(
@@ -239,11 +268,6 @@ def import_sections(data: Iterator):
             db.session.add(section)
             added += 1
         else:
-            try:
-                check_capacity(section, capacity)
-            except Failure as failure:
-                raise Failure(f"Row {row_number}: {failure}")
-            matched.add(section.id)
             updated += 1
 
         section.capacity = capacity
