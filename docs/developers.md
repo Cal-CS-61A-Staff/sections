@@ -70,3 +70,9 @@ Use "Mango 101 (Deokpy Section)" (Canvas course `157` on the sandbox), with `MOC
 1. Set up the course: sign in and use "Import courses from Canvas" on `localhost:3000/offerings`, or run `python3 -m server.seed 157`.
 2. Optionally, import the example CSVs, as above with `--course 157`.
 3. Open `localhost:3000/offerings/157/`; you should see the sections.
+
+## Deploying
+
+- **PR previews:** every PR deploys a preview (`.github/workflows/pr-staging.yml`) that uses the staging database. See [Migrations and PR Previews](migrations.md#migrations-and-pr-previews).
+- **Staging:** every push to `main` is built and deployed to `sections-staging` by a Cloud Build trigger in `staging-cdss-web-apps`. Each image is tagged with its commit SHA.
+- **Production:** pushing a `v*` tag, or publishing a GitHub Release that creates one, runs `.github/workflows/deploy-production.yml`. It waits for a reviewer's approval in the `production` environment, then deploys staging's image of the tagged commit to `sections` in `production-cdss-web-apps`, so production runs exactly what staging ran. Tag a commit on `main` that staging has built. To roll back, run the workflow from an older tag ("Run workflow", then choose the tag).
