@@ -20,3 +20,15 @@ This means **a PR that adds a migration can't be tried on its preview.** The pre
 The reverse also happens: after another PR with a migration is merged, staging's database is ahead of a preview whose branch doesn't have that migration. The preview then says to merge main into the PR's branch, which redeploys the preview with the migration.
 
 Locally, the same check tells you to run `flask --app server.main db upgrade` when your database is behind, for example after pulling a new migration.
+
+## Moving Data from the Monorepo
+
+Offerings that ran on the cs61a monorepo keep their data in its MySQL database (`sections` on `cs61a-apps-us-west1-v11`, project `cs61a-140900`). `scripts/monorepo-transfer/transfer.sh` copies it into an empty Postgres database and migrates it:
+
+1. Add `SOURCE_MYSQL_USER` and `SOURCE_MYSQL_PASSWORD` to `.env` (see `.env.example`).
+2. Start a proxy to the MySQL replica, so the copy doesn't load the live database: `cloud-sql-proxy --quota-project cs61a-140900 --port 3307 cs61a-140900:us-west1:cs61a-apps-us-west1-v11-replica`.
+3. Run `scripts/monorepo-transfer/transfer.sh <postgres URL>`. Rehearse against a local database first.
+
+pgloader's defaults don't match the models, so the script casts MySQL's `int` and `tinyint` to `integer` and `boolean`, drops the monorepo's `course DEFAULT 'cs61a'`, and skips the `flask_sessions` table. Before migrating, it creates `offerings` with the monorepo offerings' Canvas links (`link-offerings.sql`): `0001_baseline` skips an existing database only if `offerings` exists, and `0005_staff_url` gives the staff page link only to offerings that are already linked. Check the result with `flask --app server.main db check`.
+
+**The script replaces every table in the target.** Run it again only before the database goes live, for example right before switching courses over, to pick up changes made on the monorepo since the last copy.
