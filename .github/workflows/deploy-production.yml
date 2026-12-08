@@ -139,7 +139,10 @@ jobs:
           #   making Cloud Run start another one.
           # - max 10: each instance holds up to 8 database connections, so 80 at most,
           #   within production-cdss-web-apps-1's max_connections (200, shared with
-          #   oh and seating).
+          #   oh and seating). While a deploy shifts traffic, the old revision's
+          #   instances overlap the new one's, so avoid deploying during a rush.
+          # Removing a flag here doesn't reset it: set the new value (say
+          # --min-instances=0) for one deploy instead.
           flags: >-
             --service-account=sections-app@production-cdss-web-apps.iam.gserviceaccount.com
             --min-instances=1

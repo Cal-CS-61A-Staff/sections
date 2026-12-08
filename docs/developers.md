@@ -82,12 +82,12 @@ Use "Mango 101 (Deokpy Section)" (Canvas course `157` on the sandbox), with `MOC
 
 ### Production Scaling
 
-The workflow's `flags` set production's scaling. Change them there, not in the Cloud Run console, because each deploy applies them again.
+The workflow's `flags` set production's scaling. Change them there, not in the Cloud Run console, because each deploy applies them again. Removing a flag doesn't reset it, because Cloud Run keeps settings a deploy doesn't mention. To undo one, set its new value (say `--min-instances=0`).
 
 - **Min instances 1:** one instance stays warm, so nobody waits for a cold start.
 - **Concurrency 8:** each instance runs one gunicorn worker with 8 threads (see the Dockerfile), so it handles 8 requests at a time. With Cloud Run's default of 80, extra requests would queue inside a busy instance instead of starting another one.
-- **Max instances 10:** each instance holds up to 8 database connections, so sections uses at most 80. `production-cdss-web-apps-1` allows 200 (`max_connections`), shared with oh and seating.
+- **Max instances 10:** each instance holds up to 8 database connections, so sections uses at most 80. `production-cdss-web-apps-1` allows 200 (`max_connections`), shared with oh and seating. While a deploy shifts traffic, the old revision's instances keep their connections, so a deploy during a rush can briefly need twice as many. Avoid releasing while enrollment is open.
 
 Python runs one thread at a time per worker, so an instance's throughput is set by CPU, not threads. A course page load (`refresh_state`) takes about 100 ms for CS 61A's 1,700 students and 120 sections, so an instance serves about 10 a second. Ten instances serve about 100 a second.
 
-`scripts/load-test.py` checks this against a deployment. It acts as a course's students through the API, using a course admin's API key: it loads pages, and with `--enroll` it joins and leaves sections, as students do when self-enrollment opens. `--enroll` moves students between sections, so use it only on data that will be replaced, such as production's trial copy before cutover. See the script's help (`--help`) for its options.
+`scripts/load-test.py` checks this against a deployment. It acts as a course's students through the API, using a course admin's API key: it loads pages, and with `--enroll` it joins and leaves sections, as students do when self-enrollment opens. With `--enroll`, a student only joins a type of section they aren't in, and leaves it again if they got in, so enrollments end as they started (it lists anyone it couldn't take back out). They change while it runs, though, so don't use `--enroll` on a course students are using. See the script's help (`--help`) for its options.
