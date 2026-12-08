@@ -13,11 +13,14 @@ Needs an API key for the course (Admin page, API Keys), in SECTIONS_API_KEY.
 The key runs each request as a student of the course, by email (docs/api.md).
 Every request is also recorded as a use of the key, a small extra write.
 
-Example, from the repository root:
+Example, from the repository root (add --enroll only for a course nobody is
+using, such as a test copy):
 
     SECTIONS_API_KEY=... python3 scripts/load-test.py \\
-        --url https://sections-272077945922.us-west1.run.app --course 1556877 \\
-        --users 100 --duration 120 --enroll
+        --url https://<deployment> --course <canvas course id> --users 100 --duration 120
+
+Ctrl-C stops it early: each student finishes what it's doing (so a join is
+undone) and the report is printed. Press it again to quit at once.
 """
 import argparse
 import csv
@@ -42,6 +45,9 @@ def parse_args():
     parser.add_argument("--ramp", type=int, default=20, help="seconds to start every user over (default 20)")
     parser.add_argument("--think", type=float, default=2.0,
                         help="average seconds a student waits between requests (default 2)")
+    parser.add_argument("--timeout", type=float, default=60,
+                        help="seconds to wait for a page load or join before counting an error "
+                             "(default 60); undoing a join always waits up to 60")
     parser.add_argument("--enroll", action="store_true",
                         help="also join and leave sections (changes enrollments: trial data only)")
     parser.add_argument("--hot-sections", type=int, default=3,
@@ -76,14 +82,18 @@ class Results:
                 self.refusals[f"{function}: {error}"[:200]] += 1
 
 
-def call(session, base, key, function, email=None, args=None, results=None):
-    """Calls an API function as `email` (or the key's owner); returns its data or None."""
+def call(session, base, key, function, email=None, args=None, results=None, timeout=60):
+    """Calls an API function as `email` (or the key's owner).
+
+    Returns (outcome, data): outcome is "ok" (data is the function's), "refused"
+    (the function said no), or "error" (no answer, or a failed request: the
+    function may or may not have run)."""
     body = {"args": args or {}}
     if email:
         body["email"] = email
     started = time.perf_counter()
     try:
-        response = session.post(base + function, json=body, timeout=60,
+        response = session.post(base + function, json=body, timeout=timeout,
                                 headers={"Authorization": f"Bearer {key}"})
         seconds = time.perf_counter() - started
         if response.status_code != 200:
@@ -104,27 +114,53 @@ def call(session, base, key, function, email=None, args=None, results=None):
         results.add(function, seconds, outcome, error)
     elif outcome != "ok":
         sys.exit(f"{function} failed during setup ({outcome}: {error}). Check --url, --course and the key.")
-    return data
+    return outcome, data
 
 
-def student(base, key, emails, hot, args, deadline, results):
+def enrolled_in(session, base, key, email, section_id):
+    """Whether the student is in the section: True, False, or None if unknown."""
+    outcome, state = call(session, base, key, "refresh_state", email)
+    if outcome != "ok":
+        return None
+    return any(section["id"] == section_id for section in state.get("enrolledSections") or [])
+
+
+def undo_join(session, base, key, email, section_id, results):
+    """Takes the student back out of the section, or lists them as stranded."""
+    target = {"target_section_id": section_id}
+    for _ in range(3):
+        outcome, _ = call(session, base, key, "leave_section", email, target, results)
+        if outcome == "ok":
+            return
+        # A failed leave may still have happened: check before trying again.
+        if enrolled_in(session, base, key, email, section_id) is False:
+            return
+    results.stranded.append((email, section_id))
+
+
+def student(base, key, emails, hot, args, deadline, stop, results):
     """One thread, acting as its own students (no other thread uses them)."""
     session = requests.Session()
-    while time.time() < deadline:
+    while time.time() < deadline and not stop.is_set():
         email = random.choice(emails)
-        state = call(session, base, key, "refresh_state", email, results=results)
-        if args.enroll and hot and state:
+        outcome, state = call(session, base, key, "refresh_state", email, results=results,
+                              timeout=args.timeout)
+        if args.enroll and hot and outcome == "ok":
             # Only a type they aren't in: joining would otherwise move them out
             # of their own section, and leaving wouldn't put them back.
             types_in = {section["name"] for section in state.get("enrolledSections") or []}
             choices = [section for section in hot if section["name"] not in types_in]
             if choices:
-                target = {"target_section_id": random.choice(choices)["id"]}
-                if call(session, base, key, "join_section", email, target, results) is not None:
-                    if call(session, base, key, "leave_section", email, target, results) is None:
-                        results.stranded.append((email, target["target_section_id"]))
+                section_id = random.choice(choices)["id"]
+                outcome, _ = call(session, base, key, "join_section", email,
+                                  {"target_section_id": section_id}, results, timeout=args.timeout)
+                # An error (a timeout, a reset connection) may come after the
+                # join committed, so check rather than assume it didn't.
+                if outcome == "ok" or (outcome == "error" and
+                                       enrolled_in(session, base, key, email, section_id) is not False):
+                    undo_join(session, base, key, email, section_id, results)
         # Think time varies, so students don't all arrive in lockstep.
-        time.sleep(random.uniform(0, 2 * args.think))
+        stop.wait(random.uniform(0, 2 * args.think))
 
 
 def percentile(values, fraction):
@@ -167,12 +203,15 @@ def main():
     session = requests.Session()
 
     # Setup, as the key's owner: the course's students and its sections.
-    exported = call(session, base, key, "export_students")
+    _, exported = call(session, base, key, "export_students")
     rows = csv.DictReader(io.StringIO(exported["custom"]["students"]))
-    emails = [row["Email"] for row in rows]
+    # The export guards against spreadsheet formulas by putting "'" before a
+    # cell starting with =, +, - or @; take it off again.
+    emails = [row["Email"][1:] if row["Email"][:2] in ("'=", "'+", "'-", "'@") else row["Email"]
+              for row in rows]
     if not emails:
         sys.exit("The course has no students to act as.")
-    state = call(session, base, key, "refresh_state")
+    _, state = call(session, base, key, "refresh_state")
     # Only sections students may join and leave again (the course's "join" and
     # "change" settings for Lab, Discussion and Tutoring), so each join can be
     # undone, and that have a free seat.
@@ -197,18 +236,29 @@ def main():
         sys.exit(f"--users can be at most {len(emails)}, the course's students: each thread acts as its own.")
     random.shuffle(emails)
     results = Results()
+    stop = threading.Event()
     started = time.time()
     deadline = started + args.ramp + args.duration
     threads = []
-    for i in range(args.users):
-        thread = threading.Thread(target=student, daemon=True,
-                                  args=(base, key, emails[i::args.users], hot, args, deadline, results))
-        thread.start()
-        threads.append(thread)
-        time.sleep(args.ramp / args.users)
-    print(f"{args.users} students started; running until {time.strftime('%H:%M:%S', time.localtime(deadline))}")
-    for thread in threads:
-        thread.join()
+    try:
+        for i in range(args.users):
+            thread = threading.Thread(target=student, daemon=True,
+                                      args=(base, key, emails[i::args.users], hot, args, deadline, stop, results))
+            thread.start()
+            threads.append(thread)
+            if stop.wait(args.ramp / args.users):
+                break
+        print(f"{len(threads)} students started; running until "
+              f"{time.strftime('%H:%M:%S', time.localtime(deadline))}. Ctrl-C stops early.")
+        for thread in threads:
+            while thread.is_alive():
+                thread.join(0.5)
+    except KeyboardInterrupt:
+        # Let each student finish its join and leave, so none is left enrolled.
+        print("\nStopping: students are finishing what they're doing...")
+        stop.set()
+        for thread in threads:
+            thread.join()
     report(results, time.time() - started, started + args.ramp)
 
 
