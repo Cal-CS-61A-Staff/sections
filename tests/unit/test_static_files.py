@@ -81,6 +81,22 @@ class StaticFileTests(AppTestCase):
         self.assertIn("Set-Cookie", response.headers)
         self.assertTrue(response.headers["Cache-Control"].startswith("private,"))
 
+    def test_part_of_a_build_file_is_sent_as_is(self):
+        # e.g. a download manager resuming: Content-Range counts the file's own bytes
+        response = self.get("/static/index-abc123.js", headers={**BROWSER, "Range": "bytes=1000-"})
+        self.assertEqual(response.status_code, 206)
+        self.assertNotIn("Content-Encoding", response.headers)
+        self.assertEqual(response.headers["Content-Range"], f"bytes 1000-{len(SCRIPT) - 1}/{len(SCRIPT)}")
+        self.assertEqual(response.data, SCRIPT[1000:])
+        self.assertNotIn("immutable", response.headers.get("Cache-Control", ""))
+
+    def test_head_gives_the_files_size(self):
+        response = self.client.head("/static/index-abc123.js", headers=BROWSER)
+        self.addCleanup(response.close)
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("Content-Encoding", response.headers)
+        self.assertEqual(response.headers["Content-Length"], str(len(SCRIPT)))
+
     def test_missing_build_files_arent_kept(self):
         # e.g. an old build's script, asked for by a page loaded before a deploy
         response = self.get("/static/index-old.js")

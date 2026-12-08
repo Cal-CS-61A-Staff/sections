@@ -47,8 +47,22 @@ def create_app(test_config: dict | None = None) -> Flask:
         app.config.update(test_config)
     db.init_app(app)
     # Compresses responses for browsers that accept it: the React build's script, about 1.3 MB,
-    # goes out at about 240 KB, and the course pages' JSON shrinks as much.
-    Compress(app)
+    # goes out at about 240 KB, and the course pages' JSON shrinks as much. Through compress_response
+    # rather than Compress's own after_request, which compresses responses it shouldn't.
+    app.config["COMPRESS_REGISTER"] = False
+    compress = Compress(app)
+
+    # First, so it runs after the other after_request functions (Flask runs them in the reverse of
+    # the order they were added), on the response as they leave it.
+    @app.after_request
+    def compress_response(response):
+        # Not part of a file (a 206, for a Range request): its Content-Range counts the file's
+        # bytes, so compressing it would send bytes that don't match. Nor an answer to HEAD, whose
+        # Content-Length should give the file's size, not a compressed empty body's.
+        if response.status_code == 206 or request.method == "HEAD":
+            return response
+        return compress.after_request(response)
+
     # Before the other before_request hooks, so a forged post reaches no view. (The /offerings/<id>/
     # blueprint still looks up the offering first, and the schema check runs before that: URL
     # preprocessors run before these hooks.)
@@ -65,11 +79,10 @@ def create_app(test_config: dict | None = None) -> Flask:
     if test_config is None:
         check_schema_before_requests(app, MIGRATIONS_DIR)
 
-    # Registered after Compress(app), so it runs before compressing: Flask runs after_request
-    # functions in the reverse of the order they were added.
+    # Registered after compress_response, so it runs before it.
     @app.after_request
     def close_streamed_files(response):
-        # Compress replaces a streamed response's body (the file, for a static file) with its
+        # Compressing replaces a streamed response's body (the file, for a static file) with its
         # compressed chunks, so closing the response would no longer close the file.
         if response.is_streamed and hasattr(response.response, "close"):
             response.call_on_close(response.response.close)
@@ -81,7 +94,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         # a new build's have new names, so browsers may keep them without asking again. "private":
         # a signed-in user's responses carry their session cookie (Flask refreshes it on each
         # response), which no shared cache should store.
-        if request.path.startswith("/static/") and response.status_code in (200, 206, 304):
+        if request.path.startswith("/static/") and response.status_code in (200, 304):
             response.headers["Cache-Control"] = f"private, max-age={BUILD_FILE_MAX_AGE}, immutable"
         return response
 
