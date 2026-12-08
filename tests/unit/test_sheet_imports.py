@@ -189,6 +189,31 @@ class EnrollmentImportTests(CourseTestCase):
         self.assertEqual(db.session.get(Section, self.section_id).students, [])
         self.assertIsNone(User.query.filter_by(email="new@test").one_or_none())
 
+    def test_a_blank_location_matches_a_section_without_one(self):
+        # Some sections moved from the monorepo have no location.
+        section = db.session.get(Section, self.section_id)
+        section.location = None
+        db.session.commit()
+        self.import_rows(["new@test", "New", "staff@test", "", "M", "10:00a", "Lab"])
+        self.assertEqual([s.id for s in User.query.filter_by(email="new@test").one().sections], [self.section_id])
+
+    def test_a_new_students_name_and_email_must_fit(self):
+        long_email = "x" * 251 + "@test"
+        for row, message in (([long_email, "New", "staff@test", "Room", "M", "10:00a", "Lab"],
+                              "Row 2: Student Email must be at most 255 characters, but it's 256."),
+                             (["new@test", "N" * 256, "staff@test", "Room", "M", "10:00a", "Lab"],
+                              "Row 2: Student Name must be at most 255 characters, but it's 256.")):
+            with self.subTest(message), self.assertRaisesRegex(Failure, "^" + re.escape(message)):
+                self.import_rows(row)
+            db.session.rollback()
+            db.session.remove()
+        self.assertEqual(User.query.filter(User.email.in_([long_email, "new@test"])).count(), 0)
+
+    def test_a_start_a_few_seconds_off_says_so(self):
+        message = "Row 2: No section matches staff@test | Room | Mon 10:00:15 AM | Lab"
+        with self.assertRaisesRegex(Failure, "^" + re.escape(message)):
+            self.import_rows(["new@test", "New", "staff@test", "Room", "M", "10:00:15 AM", "Lab"])
+
 
 class SheetImportStaffTests(CourseTestCase):
     """Imports only make course staff a section's TA."""

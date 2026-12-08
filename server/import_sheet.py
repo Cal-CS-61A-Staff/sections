@@ -309,8 +309,7 @@ def import_enrollment(data: Iterator):
         student = people.get(row.student_email.lower())
         if student is None:
             # New to Sections (find_or_add_person, without looking them up again).
-            student = people[row.student_email.lower()] = User(email=row.student_email, name=row.student_name)
-            db.session.add(student)
+            student = people[row.student_email.lower()] = new_student(row)
         if not student.is_member_of(course):
             student.set_role(course, is_staff=False)
         staff = people.get(row.staff_email.lower())
@@ -367,9 +366,23 @@ def sections_by_key(course: str) -> dict:
     put in one is just added."""
     sections = {}
     for section in Section.query.filter_by(course=course).options(lazyload(Section.students)):
-        sections.setdefault((section.staff_id, section.name, section.start_time, section.location), []) \
+        # A blank Location on the sheet is a section with none, as some moved from the monorepo are.
+        sections.setdefault((section.staff_id, section.name, section.start_time, section.location or ""), []) \
             .append(section)
     return sections
+
+
+def new_student(row: EnrollmentRow) -> User:
+    """Someone new to Sections, as ``row`` names them, or a Failure naming the
+    row if their name or email doesn't fit, which Postgres would refuse."""
+    try:
+        check_fits("Student Email", row.student_email, User.email)
+        check_fits("Student Name", row.student_name, User.name)
+    except Failure as failure:
+        raise Failure(f"Row {row.number}: {failure}")
+    student = User(email=row.student_email, name=row.student_name)
+    db.session.add(student)
+    return student
 
 
 def row_section(row: EnrollmentRow, staff: User, sections: dict) -> Section:
@@ -392,8 +405,10 @@ def move_to_section(student: User, section: Section, course: str):
 
 
 def row_start(start_time: int) -> str:
-    """A section's start, as a person reads it, e.g. "Mon 09:00 AM"."""
-    return datetime.fromtimestamp(start_time, tz=pst).strftime("%a %I:%M %p")
+    """A section's start, as a person reads it, e.g. "Mon 09:00 AM", with its
+    seconds if it has any, so a time a few seconds off doesn't look like a match."""
+    time_format = "%a %I:%M:%S %p" if start_time % 60 else "%a %I:%M %p"
+    return datetime.fromtimestamp(start_time, tz=pst).strftime(time_format)
 
 
 def import_enrollment_from_url(url: str):
