@@ -7,7 +7,7 @@ from flask import g
 from flask_login import UserMixin, current_user
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import false, literal, types
-from sqlalchemy.orm import DeclarativeBase, joinedload
+from sqlalchemy.orm import DeclarativeBase, joinedload, lazyload, selectinload
 
 
 class Base(DeclarativeBase):
@@ -145,6 +145,21 @@ class Section(db.Model):
             "callLink": self.call_link,
         }
 
+    @staticmethod
+    def with_attendance():
+        """Query options that load what full_json shows, in three queries
+        however many sessions there are: the roster, then the sessions, then
+        their attendances with each student. Students' own sections aren't
+        loaded, since staff see every student (User.json)."""
+        return (
+            joinedload(Section.students).lazyload(User.sections),
+            # Each session's section is the one being loaded, already at hand.
+            selectinload(Section.sessions).lazyload(Session.section),
+            selectinload(Section.sessions)
+            .selectinload(Session.attendances)
+            .options(joinedload(Attendance.student).lazyload(User.sections), lazyload(Attendance.session)),
+        )
+
     @property
     def full_json(self):
         return {
@@ -197,7 +212,10 @@ class Attendance(db.Model):
     session_id: int = db.Column(db.Integer, db.ForeignKey("session.id"), index=True)
     session: Session = db.relationship(
         lambda: Session,
-        backref=db.backref("attendances", lazy="joined"),
+        # Not joined: loading an attendance would then load every attendance in
+        # its session, each with its student and their sections. Load a
+        # session's attendances where needed (see Section.with_attendance).
+        backref=db.backref("attendances"),
         lazy="joined",
         innerjoin=True,
     )
@@ -409,11 +427,7 @@ class User(db.Model, UserMixin):
     def full_json(self):
         attendances = (
             Attendance.query.filter_by(student_id=self.id, course=current_course_key())
-            .options(
-                joinedload(Attendance.session, innerjoin=True)
-                .joinedload(Session.section)
-                .joinedload(Section.staff)
-            )
+            .options(*attendance_history_options())
             .all()
         )
         return {
@@ -431,11 +445,7 @@ class User(db.Model, UserMixin):
     def simple_json(self):
         attendances = (
             Attendance.query.filter_by(student_id=self.id, course=current_course_key())
-            .options(
-                joinedload(Attendance.session, innerjoin=True)
-                .joinedload(Session.section)
-                .joinedload(Section.staff)
-            )
+            .options(*attendance_history_options())
             .all()
         )
         return {
@@ -462,6 +472,18 @@ class User(db.Model, UserMixin):
                 )
             ],
         }
+
+
+def attendance_history_options():
+    """Query options for a person's attendance history: each attendance's
+    session and section, and the section's TA, but not the section's roster
+    or the student again (it's the person whose history this is)."""
+    section = joinedload(Attendance.session, innerjoin=True).joinedload(Session.section)
+    return (
+        section.lazyload(Section.students),
+        section.joinedload(Section.staff).lazyload(User.sections),
+        lazyload(Attendance.student),
+    )
 
 
 def with_email(email: str):
