@@ -55,11 +55,14 @@ class StaticFileTests(AppTestCase):
                 self.assertEqual(response.headers["Content-Encoding"], encoding)
                 self.assertIn("Accept-Encoding", response.headers["Vary"])
                 self.assertLess(len(response.data), len(SCRIPT) / 10)
+                # Its bytes aren't the file's, so it doesn't offer ranges of them.
+                self.assertNotIn("Accept-Ranges", response.headers)
                 self.assertEqual(decompressed(response), SCRIPT)
 
     def test_build_files_are_sent_as_is_to_browsers_that_dont_accept_compression(self):
         response = self.get("/static/index-abc123.js")
         self.assertNotIn("Content-Encoding", response.headers)
+        self.assertEqual(response.headers["Accept-Ranges"], "bytes")
         self.assertEqual(response.data, SCRIPT)
 
     def test_browsers_keep_build_files(self):
@@ -88,6 +91,7 @@ class StaticFileTests(AppTestCase):
         self.assertNotIn("Content-Encoding", response.headers)
         self.assertEqual(response.headers["Content-Range"], f"bytes 1000-{len(SCRIPT) - 1}/{len(SCRIPT)}")
         self.assertEqual(response.data, SCRIPT[1000:])
+        self.assertIn("Accept-Encoding", response.headers["Vary"])
         self.assertNotIn("immutable", response.headers.get("Cache-Control", ""))
 
     def test_head_gives_the_files_size(self):
@@ -96,6 +100,7 @@ class StaticFileTests(AppTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertNotIn("Content-Encoding", response.headers)
         self.assertEqual(response.headers["Content-Length"], str(len(SCRIPT)))
+        self.assertIn("Accept-Encoding", response.headers["Vary"])
 
     def test_missing_build_files_arent_kept(self):
         # e.g. an old build's script, asked for by a page loaded before a deploy

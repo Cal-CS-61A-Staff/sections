@@ -1,6 +1,7 @@
+import functools
 import os
 
-from flask import Flask, request
+from flask import Flask, Response, request
 from flask_compress import Compress
 from flask_migrate import Migrate
 from jinja2 import ChoiceLoader, FileSystemLoader
@@ -54,14 +55,7 @@ def create_app(test_config: dict | None = None) -> Flask:
 
     # First, so it runs after the other after_request functions (Flask runs them in the reverse of
     # the order they were added), on the response as they leave it.
-    @app.after_request
-    def compress_response(response):
-        # Not part of a file (a 206, for a Range request): its Content-Range counts the file's
-        # bytes, so compressing it would send bytes that don't match. Nor an answer to HEAD, whose
-        # Content-Length should give the file's size, not a compressed empty body's.
-        if response.status_code == 206 or request.method == "HEAD":
-            return response
-        return compress.after_request(response)
+    app.after_request(functools.partial(compress_response, compress))
 
     # Before the other before_request hooks, so a forged post reaches no view. (The /offerings/<id>/
     # blueprint still looks up the offering first, and the schema check runs before that: URL
@@ -103,3 +97,22 @@ def create_app(test_config: dict | None = None) -> Flask:
         return "ok"
 
     return app
+
+
+def compress_response(compress: Compress, response: Response) -> Response:
+    """``response``, compressed if the browser accepts it and it should be."""
+    # Not part of a file (a 206, for a Range request): its Content-Range counts the file's bytes,
+    # so compressing it would send bytes that don't match. Nor an answer to HEAD, whose
+    # Content-Length should give the file's size, not a compressed empty body's. So HEAD doesn't
+    # show the Content-Encoding and ETag a GET would; HTTP allows that, and nothing here sends HEAD
+    # for these files.
+    if response.status_code == 206 or request.method == "HEAD":
+        # The same URL's other responses are compressed or not by Accept-Encoding.
+        response.vary.add("Accept-Encoding")
+        return response
+    response = compress.after_request(response)
+    if "Content-Encoding" in response.headers:
+        # A range of the compressed body isn't a range of the file, which is what a Range request
+        # gets (above).
+        response.headers.pop("Accept-Ranges", None)
+    return response
