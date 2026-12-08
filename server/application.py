@@ -1,6 +1,7 @@
 import os
 
-from flask import Flask
+from flask import Flask, request
+from flask_compress import Compress
 from flask_migrate import Migrate
 from jinja2 import ChoiceLoader, FileSystemLoader
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -20,6 +21,8 @@ SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
 TEMPLATES_DIR = os.path.join(SERVER_DIR, "templates")
 # Schema changes are Alembic migrations here; `flask db upgrade` applies them.
 MIGRATIONS_DIR = os.path.join(SERVER_DIR, "migrations")
+# How long browsers keep the React build's files (see cache_build_files): a year.
+BUILD_FILE_MAX_AGE = 365 * 24 * 60 * 60
 
 
 def create_app(test_config: dict | None = None) -> Flask:
@@ -43,6 +46,9 @@ def create_app(test_config: dict | None = None) -> Flask:
     else:
         app.config.update(test_config)
     db.init_app(app)
+    # Compresses responses for browsers that accept it: the React build's script, about 1.3 MB,
+    # goes out at about 240 KB, and the course pages' JSON shrinks as much.
+    Compress(app)
     # Before the other before_request hooks, so a forged post reaches no view. (The /offerings/<id>/
     # blueprint still looks up the offering first, and the schema check runs before that: URL
     # preprocessors run before these hooks.)
@@ -58,6 +64,26 @@ def create_app(test_config: dict | None = None) -> Flask:
     # their databases have no migration to check. test_schema_check tests it.
     if test_config is None:
         check_schema_before_requests(app, MIGRATIONS_DIR)
+
+    # Registered after Compress(app), so it runs before compressing: Flask runs after_request
+    # functions in the reverse of the order they were added.
+    @app.after_request
+    def close_streamed_files(response):
+        # Compress replaces a streamed response's body (the file, for a static file) with its
+        # compressed chunks, so closing the response would no longer close the file.
+        if response.is_streamed and hasattr(response.response, "close"):
+            response.call_on_close(response.response.close)
+        return response
+
+    @app.after_request
+    def cache_build_files(response):
+        # The React build's files under /static/ have a hash of their contents in their names, and
+        # a new build's have new names, so browsers may keep them without asking again. "private":
+        # a signed-in user's responses carry their session cookie (Flask refreshes it on each
+        # response), which no shared cache should store.
+        if request.path.startswith("/static/") and response.status_code in (200, 206, 304):
+            response.headers["Cache-Control"] = f"private, max-age={BUILD_FILE_MAX_AGE}, immutable"
+        return response
 
     @app.route("/health")
     def health():
