@@ -52,22 +52,22 @@ class QuerySizeTests(CourseTestCase):
     @contextmanager
     def counting_rows(self):
         """Yields a list that holds, afterwards, the number of rows returned by
-        the SELECTs run meanwhile."""
-        statements = []
+        the queries run meanwhile. Each is counted just before it runs, on its
+        own cursor, so against the data as that query sees it."""
+        counts = []
 
-        def record(conn, cursor, statement, parameters, context, executemany):
-            if statement.lstrip().upper().startswith("SELECT"):
-                statements.append((statement, parameters))
+        def count(conn, cursor, statement, parameters, context, executemany):
+            if statement.lstrip().upper().startswith(("SELECT", "WITH")):
+                cursor.execute(f"SELECT count(*) FROM ({statement}) AS q", parameters)
+                counts.append(cursor.fetchone()[0])
 
-        event.listen(db.engine, "before_cursor_execute", record)
+        event.listen(db.engine, "before_cursor_execute", count)
         result = []
         try:
             yield result
         finally:
-            event.remove(db.engine, "before_cursor_execute", record)
-        with db.engine.connect() as conn:
-            result.append(sum(conn.exec_driver_sql(f"SELECT count(*) FROM ({statement}) AS q", parameters).scalar()
-                              for statement, parameters in statements))
+            event.remove(db.engine, "before_cursor_execute", count)
+        result.append(sum(counts))
 
     def rows_for(self, method, **args):
         db.session.remove()
@@ -99,3 +99,9 @@ class QuerySizeTests(CourseTestCase):
     def test_a_students_history_reads_only_their_attendance(self):
         self.add_sessions(4)
         self.assertLessEqual(self.rows_for("fetch_user", user_id=str(self.known_id)), self.sessions + OVERHEAD)
+
+    def test_an_admins_attendance_lookup_reads_only_the_students_attendance(self):
+        self.make_staff_admin()
+        self.add_sessions(4)
+        self.assertLessEqual(self.rows_for("get_student_lab_attendance", email="known@test"),
+                             self.sessions + OVERHEAD)

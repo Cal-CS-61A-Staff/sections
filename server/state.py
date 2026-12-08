@@ -1502,7 +1502,8 @@ def create_state_client(app: flask.Flask):
                 Section.name == 'Discussion',
                 Section.course == get_course()
             )
-            .options(joinedload(Attendance.session))
+            # Only each session's start time: not its section and roster, nor the student.
+            .options(joinedload(Attendance.session).lazyload(Session.section), lazyload(Attendance.student))
             .all()
             )
             discussion_present_days = [attendance.session.start_time for attendance in attendances]
@@ -1522,7 +1523,8 @@ def create_state_client(app: flask.Flask):
                 Section.name == 'Lab',
                 Section.course == get_course()
             )
-            .options(joinedload(Attendance.session))
+            # Only each session's start time: not its section and roster, nor the student.
+            .options(joinedload(Attendance.session).lazyload(Session.section), lazyload(Attendance.student))
             .all()
             )
             lab_present_days = [attendance.session.start_time for attendance in attendances]
@@ -1541,7 +1543,8 @@ def create_state_client(app: flask.Flask):
                 Section.name == 'Tutoring',
                 Section.course == get_course()
             )
-            .options(joinedload(Attendance.session))
+            # Only each session's start time: not its section and roster, nor the student.
+            .options(joinedload(Attendance.session).lazyload(Session.section), lazyload(Attendance.student))
             .all()
             )
             tutoring_present_days = [attendance.session.start_time for attendance in attendances]
