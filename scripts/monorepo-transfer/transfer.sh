@@ -8,7 +8,8 @@
 # and a Cloud SQL proxy to the monorepo's MySQL on 127.0.0.1:3307.
 #
 # The target must have no tables, unless --reset is given: then every table and
-# type in its public schema that the connecting user owns is dropped first,
+# enum type in its public schema is dropped first (it stops, changing nothing,
+# if the connecting user doesn't own every table),
 # with all of its data. Never use --reset on a database that's live.
 set -euo pipefail
 RESET=false
@@ -25,13 +26,32 @@ python3 -I - "$REPO/.env" "$TARGET" > "$LOAD" <<'PY'
 import sys, urllib.parse as u
 env = dict(l.strip().split("=", 1) for l in open(sys.argv[1]) if "=" in l and not l.lstrip().startswith("#"))
 q = lambda k: u.quote(env[k].strip('"\''), safe="")
-# pgloader doesn't decode %40 and needs a password, so rewrite the target for it:
-# "@@" is its escape for "@" (IAM users are emails), and a Cloud SQL proxy with
-# --auto-iam-authn ignores the password it's given.
-t = u.urlsplit(sys.argv[2])
-user = u.unquote(t.username or "").replace("@", "@@")
-password = t.password or "unused"
-target = f"postgresql://{user}:{password}@{t.hostname}:{t.port or 5432}{t.path}"
+
+
+def pgloader_url(url):
+    """The target URL as pgloader reads it, which psql and SQLAlchemy read differently.
+
+    pgloader doesn't decode %-escapes in the user and password, and escapes "@"
+    as "@@" instead. IAM database users are emails, so they need that, and also
+    a password: pgloader fails without one, and a Cloud SQL proxy with
+    --auto-iam-authn ignores the one it's given. Any other URL is left as it is,
+    and the host, port, path and query are always kept as they are.
+    """
+    t = u.urlsplit(url)
+    if t.username is None or "%" not in t.netloc.rpartition("@")[0]:
+        return url
+    user = u.unquote(t.username)
+    password = u.unquote(t.password) if t.password is not None else None
+    if password is None and "@" in user:
+        password = "unused"
+    userinfo = user.replace("@", "@@")
+    if password is not None:
+        userinfo += ":" + password.replace("@", "@@")
+    hostport = t.netloc.rpartition("@")[2]
+    return u.urlunsplit((t.scheme, f"{userinfo}@{hostport}", t.path, t.query, t.fragment))
+
+
+target = pgloader_url(sys.argv[2])
 print(f"""LOAD DATABASE
   FROM mysql://{q("SOURCE_MYSQL_USER")}:{q("SOURCE_MYSQL_PASSWORD")}@127.0.0.1:3307/sections
   INTO {target}
@@ -51,13 +71,20 @@ AFTER LOAD DO
   $$ ALTER TABLE "user" ALTER COLUMN course DROP DEFAULT; $$;""")
 PY
 
-TABLES=$(psql -v ON_ERROR_STOP=1 -Atq "$TARGET" -c \
-  "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")
+# Tables in the public schema: all of them, and those owned by someone else.
+read -r TABLES OTHERS < <(psql -v ON_ERROR_STOP=1 -AtqF ' ' "$TARGET" -c \
+  "SELECT count(*), count(*) FILTER (WHERE tableowner <> current_user)
+   FROM pg_tables WHERE schemaname = 'public'")
 if [ "$TABLES" != 0 ] && [ "$RESET" != true ]; then
   echo "The target already has $TABLES tables. To replace them and all of their data, pass --reset." >&2
   exit 1
 fi
 if [ "$RESET" = true ]; then
+  # Check before dropping anything, so a reset never leaves half a database.
+  if [ "$OTHERS" != 0 ]; then
+    echo "$OTHERS tables are owned by another user, so --reset can't drop them; drop them as their owner first. Nothing was changed." >&2
+    exit 1
+  fi
   echo "== reset (dropping $TABLES tables)"
   # Drop objects one by one, not with DROP OWNED, which would also revoke the
   # user's CREATE on the public schema. Sequences go with their tables.
@@ -75,11 +102,6 @@ BEGIN
   END LOOP;
 END $$;
 SQL
-  LEFT=$(psql -Atq "$TARGET" -c "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")
-  if [ "$LEFT" != 0 ]; then
-    echo "$LEFT tables are left that this user doesn't own; drop them as their owner." >&2
-    exit 1
-  fi
 fi
 
 echo "== pgloader"
