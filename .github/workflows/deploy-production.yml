@@ -1,0 +1,157 @@
+name: Production Deployment
+
+# Deploys a release tag (v*), pushed directly or by publishing a GitHub Release,
+# to production. Every deploy waits for approval in the `production` environment.
+# To redeploy or roll back, run this workflow from an older tag; manual runs
+# don't run migrations, so deploy new releases by pushing a tag.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  # Lets google-github-actions/auth exchange GitHub's OIDC token for GCP credentials.
+  id-token: write
+
+env:
+  # Keyless auth via Workload Identity Federation. Only jobs in this repository's
+  # `production` environment may impersonate the deployer service account.
+  WORKLOAD_IDENTITY_PROVIDER: projects/272077945922/locations/global/workloadIdentityPools/github/providers/berkeley-cdss
+  DEPLOYER_SERVICE_ACCOUNT: sections-gh-actions-deployer@production-cdss-web-apps.iam.gserviceaccount.com
+  # Staging's Cloud Build trigger builds every commit on main into this image,
+  # tagged with the commit SHA. Production runs the same image, not a rebuild.
+  STAGING_IMAGE: us-west1-docker.pkg.dev/staging-cdss-web-apps/cloud-run-source-deploy/sections/sections-staging
+  # Production keeps its own copy of each released image, tagged with the commit
+  # and the release, so rollbacks don't depend on staging keeping old images.
+  RELEASE_IMAGE: us-west1-docker.pkg.dev/production-cdss-web-apps/sections/sections
+
+# One production deploy at a time; a newer one waits instead of cancelling a deploy
+# mid-way. A run waiting for approval holds its place, so reject a deploy you
+# won't approve before tagging again: GitHub keeps one waiting run per group, so
+# a third tag would silently cancel the second's run.
+concurrency:
+  group: production-sections
+  cancel-in-progress: false
+
+jobs:
+  # Runs before the approval request, so a tag that can't be deployed never asks for one.
+  check-tag:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the release tag
+        run: |
+          # The environment only accepts v* tags, and the tag also names the
+          # release image, so it must be a valid Docker tag (no "+", for example).
+          if [ "$GITHUB_REF_TYPE" != tag ] || [[ ! "$GITHUB_REF_NAME" =~ ^v[A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::Deploy from a tag like v1.2.0 (letters, digits, '.', '_' and '-'), not $GITHUB_REF_TYPE '$GITHUB_REF_NAME'."
+            exit 1
+          fi
+
+  deploy:
+    needs: check-tag
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ steps.deploy.outputs.url }}
+    steps:
+      - id: auth
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ env.WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ env.DEPLOYER_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v3
+
+      - name: Let Docker use Artifact Registry
+        run: gcloud auth configure-docker us-west1-docker.pkg.dev --quiet
+
+      - name: Find the release image, copying it from staging the first time
+        id: image
+        run: |
+          err=$(mktemp)
+          # Prints an image's digest. Returns 1 if the repository has no such
+          # image, and 2 on any other error (permissions, auth, a repository
+          # that doesn't exist), which it shows.
+          lookup() {
+            if gcloud artifacts docker images describe "$1" \
+                --format='value(image_summary.digest)' 2>"$err"; then
+              return 0
+            fi
+            grep -q 'Image not found' "$err" && return 1
+            cat "$err" >&2
+            return 2
+          }
+
+          # A rollback or rerun finds the image production already copied.
+          status=0
+          digest=$(lookup "$RELEASE_IMAGE:$GITHUB_SHA") || status=$?
+          if [ "$status" = 2 ]; then
+            echo "::error::Couldn't look up $RELEASE_IMAGE:$GITHUB_SHA (error above)."
+            exit 1
+          fi
+
+          if [ "$status" = 1 ]; then
+            # A tag on a just-merged commit can arrive before staging's build
+            # finishes, so wait up to 15 minutes for its image.
+            for attempt in $(seq 1 30); do
+              status=0
+              digest=$(lookup "$STAGING_IMAGE:$GITHUB_SHA") || status=$?
+              [ "$status" = 0 ] && break
+              if [ "$status" = 2 ]; then
+                echo "::error::Couldn't look up $STAGING_IMAGE:$GITHUB_SHA (error above)."
+                exit 1
+              fi
+              echo "No staging image for $GITHUB_SHA yet; waiting."
+              sleep 30
+            done
+            if [ "$status" != 0 ]; then
+              echo "::error::Staging has no image of $GITHUB_SHA. Tag a commit on main that staging has built."
+              exit 1
+            fi
+            # --prefer-index=false copies the manifest as it is, so the digest (the
+            # exact image staging ran) is unchanged; without it, buildx wraps the
+            # image in a new index with a different digest.
+            docker buildx imagetools create --prefer-index=false \
+              --tag "$RELEASE_IMAGE:$GITHUB_SHA" "$STAGING_IMAGE@$digest"
+            copied=$(lookup "$RELEASE_IMAGE:$GITHUB_SHA") || true
+            if [ "$copied" != "$digest" ]; then
+              echo "::error::The copy's digest (${copied:-not found}) differs from staging's ($digest). Delete $RELEASE_IMAGE:$GITHUB_SHA before running this again, or a rerun will deploy the copy."
+              exit 1
+            fi
+          fi
+
+          gcloud artifacts docker tags add "$RELEASE_IMAGE@$digest" "$RELEASE_IMAGE:$GITHUB_REF_NAME" --quiet
+          echo "image=$RELEASE_IMAGE@$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy to Cloud Run (Production)
+        id: deploy
+        uses: google-github-actions/deploy-cloudrun@v3
+        with:
+          service: sections
+          region: us-west1
+          image: ${{ steps.image.outputs.image }}
+          flags: '--service-account=sections-app@production-cdss-web-apps.iam.gserviceaccount.com --max-instances=3'
+          # This file is the whole configuration: a variable or secret removed
+          # here is removed from the service, not kept from an earlier deploy.
+          env_vars_update_strategy: overwrite
+          secrets_update_strategy: overwrite
+          env_vars: |
+            FLASK_ENV=production
+            # Migrations run when a new revision starts, before it takes traffic,
+            # but only for a pushed tag. A manual run redeploys or rolls back, and
+            # older code can't run `flask db upgrade` on a database that has a
+            # newer migration (it keeps serving that database without it).
+            RUN_MIGRATIONS=${{ github.event_name == 'push' }}
+            CANVAS_SERVER_URL=https://bcourses.berkeley.edu/
+            ADMIN_OVERRIDE_CANVAS_COURSE_ID=1549197
+            GOOGLE_SERVICE_ACCOUNT_EMAIL=sections-app@production-cdss-web-apps.iam.gserviceaccount.com
+            # Cloud SQL IAM database auth as the service's own account; no password.
+            CLOUD_SQL_INSTANCE=production-cdss-web-apps:us-west1:production-cdss-web-apps-1
+            DB_USER=sections-app@production-cdss-web-apps.iam
+            DB_NAME=sections
+          secrets: |
+            CANVAS_CLIENT_ID=sections-canvas-client-id:latest
+            CANVAS_CLIENT_SECRET=sections-canvas-client-secret:latest
+            SECRET_KEY=sections-secret-key:latest

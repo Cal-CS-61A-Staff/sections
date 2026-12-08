@@ -70,3 +70,12 @@ Use "Mango 101 (Deokpy Section)" (Canvas course `157` on the sandbox), with `MOC
 1. Set up the course: sign in and use "Import courses from Canvas" on `localhost:3000/offerings`, or run `python3 -m server.seed 157`.
 2. Optionally, import the example CSVs, as above with `--course 157`.
 3. Open `localhost:3000/offerings/157/`; you should see the sections.
+
+## Deploying
+
+- **PR previews:** every PR deploys a preview (`.github/workflows/pr-staging.yml`) that uses the staging database. See [Migrations and PR Previews](migrations.md#migrations-and-pr-previews).
+- **Staging:** every push to `main` is built and deployed to `sections-staging` by a Cloud Build trigger in `staging-cdss-web-apps`. Each image is tagged with its commit SHA.
+- **Production:** pushing a `v*` tag, or publishing a GitHub Release that creates one, runs `.github/workflows/deploy-production.yml`. It waits for a reviewer's approval in the `production` environment. The first time a commit is released, it copies staging's image of that commit, with the same digest, into the `sections` repository in `production-cdss-web-apps`. It then deploys that image to the `sections` service, so production runs exactly what staging ran. Tag a commit on `main` that staging has built.
+  - To roll back, run the workflow from an older tag ("Run workflow", then choose the tag). It deploys production's own copy of that image, so it works even after staging has deleted old images. A manual run doesn't run migrations: the older code keeps working on the newer database (see [Migrations](migrations.md)), and couldn't migrate it anyway. So deploy new releases by pushing a tag.
+  - Reject a deploy you won't approve before tagging again. A run waiting for approval holds up later ones, and a third tag silently cancels the second's run.
+  - The workflow sets the service's whole configuration: a variable or secret removed from it is removed from the service.
