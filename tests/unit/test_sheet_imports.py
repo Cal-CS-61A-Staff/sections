@@ -3,13 +3,15 @@
 import re
 from unittest.mock import patch
 
+from sqlalchemy import event
+
 from canvasapi.exceptions import Forbidden, InvalidAccessToken, Unauthorized
 
 from flask import g
 
 from server.import_sheet import import_enrollment, import_sections, parse_time_string
 from server.models import Failure, Offering, Section, User, db
-from tests.unit.support import CS61A, DATA8, CourseTestCase, canvas_course
+from tests.unit.support import CS61A, DATA8, CourseTestCase, canvas_course, lab
 
 
 class SheetImportsTests(CourseTestCase):
@@ -116,6 +118,76 @@ class SheetImportsTests(CourseTestCase):
                 ["staff@test", "Staff", "30", "Room A", "M", "10:00a", "11:00a", "", "TRUE", "Lab"],
                 ["staff@test", "Staff", "30", "Room B", "M", "10:00a", "09:00a", "", "TRUE", "Lab"])
         self.assertEqual(Section.query.filter_by(location="Room A").count(), 0)
+
+
+ENROLLMENT_HEADER = ["Student Email", "Student Name", "Staff Email", "Location", "Day", "Start", "Type"]
+
+
+class EnrollmentImportTests(CourseTestCase):
+    """Importing enrollment: who ends up where, and how much it asks the database."""
+
+    def setUp(self):
+        super().setUp()
+        # Two of the staff member's labs at the same time, in Room and Room 2.
+        first = db.session.get(Section, self.section_id)
+        first.start_time = parse_time_string("M", "10:00a")
+        second = lab("cs61a", location="Room 2")
+        second.staff, second.start_time = first.staff, first.start_time
+        db.session.add(second)
+        db.session.commit()
+        self.second_id = second.id
+
+    def import_rows(self, *rows):
+        with self.app.test_request_context():
+            g.offering = Offering.query.filter_by(canvas_id=CS61A).one()
+            import_enrollment(iter([ENROLLMENT_HEADER, *rows]))
+        db.session.remove()
+
+    def selects_for(self, students):
+        """How many SELECTs importing ``students`` new students runs."""
+        selects = []
+
+        def count(conn, cursor, statement, *args):
+            if statement.lstrip().upper().startswith("SELECT"):
+                selects.append(statement)
+
+        rows = [[f"student{i}-{students}@test", "New", "staff@test", "Room", "M", "10:00a", "Lab"]
+                for i in range(students)]
+        event.listen(db.engine, "before_cursor_execute", count)
+        try:
+            self.import_rows(*rows)
+        finally:
+            event.remove(db.engine, "before_cursor_execute", count)
+        return len(selects)
+
+    def test_reads_people_and_sections_once_however_many_rows(self):
+        self.assertEqual(self.selects_for(30), self.selects_for(3))
+        self.assertEqual(len(db.session.get(Section, self.section_id).students), 33)
+
+    def test_a_new_student_listed_twice_is_added_once_and_moved(self):
+        self.import_rows(["new@test", "New", "staff@test", "Room", "M", "10:00a", "Lab"],
+                         ["NEW@test", "New", "staff@test", "Room 2", "M", "10:00a", "Lab"])
+        student = User.query.filter(User.email.ilike("new@test")).one()
+        self.assertEqual(student.email, "new@test")
+        self.assertEqual([s.id for s in student.sections], [self.second_id])
+        self.assertIn("cs61a", student.student_offerings)
+
+    def test_a_row_must_match_exactly_one_section(self):
+        # A copy of the second lab: same staff, type, time and place.
+        copy = lab("cs61a", location="Room 2")
+        copy.staff_id, copy.start_time = self.staff_id, parse_time_string("M", "10:00a")
+        db.session.add(copy)
+        db.session.commit()
+        for location, problem in (("Room 9", "No section matches"), ("Room 2", "2 sections match")):
+            message = f"Row 3: {problem} staff@test | {location} | Mon 10:00 AM | Lab, so new@test can't be put in it."
+            with self.subTest(location), self.assertRaisesRegex(Failure, "^" + re.escape(message)):
+                self.import_rows(["known@test", "Known", "staff@test", "Room", "M", "10:00a", "Lab"],
+                                 ["new@test", "New", "staff@test", location, "M", "10:00a", "Lab"])
+            db.session.rollback()
+            db.session.remove()
+        # Nothing was saved, not even the first row.
+        self.assertEqual(db.session.get(Section, self.section_id).students, [])
+        self.assertIsNone(User.query.filter_by(email="new@test").one_or_none())
 
 
 class SheetImportStaffTests(CourseTestCase):

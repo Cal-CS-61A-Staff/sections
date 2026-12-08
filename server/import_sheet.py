@@ -8,12 +8,13 @@ from zoneinfo import ZoneInfo
 
 from flask import current_app
 from sqlalchemy import func
+from sqlalchemy.orm import lazyload
 
 from server.course_staff import StaffCheck
 from server.offering import get_course
 from server.google_sheets import read_spreadsheet
 from dataclasses import asdict, dataclass, field, fields
-from server.models import Failure, Section, User, check_fits, db, find_or_add_person, offering_member, user_section, with_email
+from server.models import Failure, Section, User, check_fits, db, find_or_add_person, user_section, with_email
 
 # Sample Spreadsheet Link: https://docs.google.com/spreadsheets/d/1WL7gXiBxPe6aUFBKfEOVS6iY27ITy9mARupLoJX-ouE/edit?usp=sharing
 pst = ZoneInfo("US/Pacific")
@@ -292,55 +293,107 @@ def import_sections_from_url(url: str):
 
 
 def import_enrollment(data: Iterator):
-    model = EnrollmentHeader()
-    header = process_header(model, next(data))
-    staff_check = StaffCheck()
+    """Put each student on the sheet in their row's section, out of any other
+    section of its type here, adding them to the offering (and to Sections) if
+    they're new. Fails, naming the row, if a row's staff member isn't on staff
+    here or no section here matches it.
 
-    for row_number, row in enumerate(data, start=2):
-        student_email = row_email(row, header.student_email_index, "Student Email", row_number)
-        student_name = row[header.student_name_index]
-        staff_email = row_email(row, header.staff_email_index, "Staff Email", row_number)
-        location = row[header.location_index]
+    Everyone and every section the sheet names is read up front, in two
+    queries, rather than a few queries per row."""
+    course = get_course()
+    rows = enrollment_rows(data)
+    people = people_by_email({email for row in rows for email in (row.student_email, row.staff_email)})
+    sections = sections_by_key(course)
+    staff_check = StaffCheck()
+    for row in rows:
+        student = people.get(row.student_email.lower())
+        if student is None:
+            # New to Sections (find_or_add_person, without looking them up again).
+            student = people[row.student_email.lower()] = User(email=row.student_email, name=row.student_name)
+            db.session.add(student)
+        if not student.is_member_of(course):
+            student.set_role(course, is_staff=False)
+        staff = people.get(row.staff_email.lower())
+        if staff is None or not staff.is_member_of(course):
+            raise Failure(f"Row {row.number}: {row.staff_email} isn't on staff in this course.")
+        try:
+            staff_check.check(staff, row.staff_email)
+        except Failure as failure:
+            raise Failure(f"Row {row.number}: {failure}")
+        move_to_section(student, row_section(row, staff, sections), course)
+    db.session.commit()
+
+
+@dataclass
+class EnrollmentRow:
+    number: int
+    student_email: str
+    student_name: str
+    staff_email: str
+    location: str
+    start_time: int
+    section_type: str
+
+
+def enrollment_rows(data: Iterator) -> List[EnrollmentRow]:
+    """The Enrollment sheet's rows, checked: fails, naming the row, on a blank
+    or malformed email or a time that can't be read."""
+    header = process_header(EnrollmentHeader(), next(data))
+    rows = []
+    for number, row in enumerate(data, start=2):
+        student_email = row_email(row, header.student_email_index, "Student Email", number)
+        staff_email = row_email(row, header.staff_email_index, "Staff Email", number)
         try:
             start_time = parse_time_string(row[header.day_index], row[header.start_index], "Start time")
         except Failure as failure:
-            raise Failure(f"Row {row_number}: {failure}")
-        section_type = row[header.type_index]
+            raise Failure(f"Row {number}: {failure}")
+        rows.append(EnrollmentRow(number, student_email, row[header.student_name_index], staff_email,
+                                  row[header.location_index], start_time, row[header.type_index]))
+    return rows
 
-        student = offering_member(email=student_email)
-        if student is None:
-            student = find_or_add_person(student_email, student_name)
-            student.set_role(get_course(), is_staff=False)
 
-        staff = offering_member(email=staff_email)
-        if staff is None:
-            raise Failure(f"Row {row_number}: {staff_email} isn't on staff in this course.")
-        try:
-            staff_check.check(staff, staff_email)
-        except Failure as failure:
-            raise Failure(f"Row {row_number}: {failure}")
+def people_by_email(emails) -> dict:
+    """The people with these emails, by lowercased email, in one query.
+    Emails are matched ignoring case, as with_email does."""
+    lowered = {email.lower() for email in emails}
+    if not lowered:
+        return {}
+    return {user.email.lower(): user for user in User.query.filter(func.lower(User.email).in_(lowered))}
 
-        # Assumes that each section can be uniquely identified by the below parameters
-        section = Section.query.filter_by(
-            staff=staff,
-            course=get_course(),
-            name=section_type,
-            start_time=start_time,
-            location=location
-        ).one_or_none()
 
-        if section is None:
-            raise Failure(f"Unable to import enrollment data for {student_email}! Trying to enroll in {staff_email} | {location} | {start_time} | {section_type}")
+def sections_by_key(course: str) -> dict:
+    """The offering's sections, in one query, by what an Enrollment row names:
+    staff, type, start time and location. Their rosters aren't read: a student
+    put in one is just added."""
+    sections = {}
+    for section in Section.query.filter_by(course=course).options(lazyload(Section.students)):
+        sections.setdefault((section.staff_id, section.name, section.start_time, section.location), []) \
+            .append(section)
+    return sections
 
-        # If user is already in a section of the same type, remove it and add target section
-        for s in student.sections_in(get_course()):
-            if s.name == section.name:
-                student.sections.remove(s)
-                break
-        student.sections.append(section)
-        db.session.add(student)
 
-    db.session.commit()
+def row_section(row: EnrollmentRow, staff: User, sections: dict) -> Section:
+    """The one section that ``row`` names, or a Failure naming the row."""
+    matches = sections.get((staff.id, row.section_type, row.start_time, row.location), [])
+    if len(matches) != 1:
+        problem = "No section matches" if not matches else f"{len(matches)} sections match"
+        raise Failure(f"Row {row.number}: {problem} {row.staff_email} | {row.location} | "
+                      f"{row_start(row.start_time)} | {row.section_type}, so {row.student_email} can't be put in it.")
+    return matches[0]
+
+
+def move_to_section(student: User, section: Section, course: str):
+    """Put ``student`` in ``section``, out of any other section of its type here."""
+    for other in student.sections_in(course):
+        if other.name == section.name:
+            student.sections.remove(other)
+            break
+    student.sections.append(section)
+
+
+def row_start(start_time: int) -> str:
+    """A section's start, as a person reads it, e.g. "Mon 09:00 AM"."""
+    return datetime.fromtimestamp(start_time, tz=pst).strftime("%a %I:%M %p")
 
 
 def import_enrollment_from_url(url: str):
