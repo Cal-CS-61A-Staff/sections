@@ -29,6 +29,16 @@ Offerings that ran on the cs61a monorepo keep their data in its MySQL database (
 2. Start a proxy to the MySQL replica, so the copy doesn't load the live database: `cloud-sql-proxy --quota-project cs61a-140900 --port 3307 cs61a-140900:us-west1:cs61a-apps-us-west1-v11-replica`.
 3. Run `scripts/monorepo-transfer/transfer.sh <postgres URL>`. Rehearse against a local database first.
 
+On Cloud SQL, load the data as the app's own IAM database user, so the app owns the tables and its migrations can alter them. On Postgres 16 and later, `postgres` can't give its tables to an IAM user afterwards. Connect through a proxy that impersonates the app's service account, which needs Service Account Token Creator on it (remove the role afterwards):
+
+```
+cloud-sql-proxy --auto-iam-authn --impersonate-service-account=sections-app@production-cdss-web-apps.iam.gserviceaccount.com \
+  --port 5545 production-cdss-web-apps:us-west1:production-cdss-web-apps-1
+scripts/monorepo-transfer/transfer.sh "postgresql://sections-app%40production-cdss-web-apps.iam@127.0.0.1:5545/sections?sslmode=disable"
+```
+
+The app's user also needs `CREATE` on the database's `public` schema, granted once by `postgres`.
+
 pgloader's defaults don't match the models, so the script casts MySQL's `int` and `tinyint` to `integer` and `boolean`, drops the monorepo's `course DEFAULT 'cs61a'`, and skips the `flask_sessions` table. Before migrating, it creates `offerings` with the monorepo offerings' Canvas links (`link-offerings.sql`): `0001_baseline` skips an existing database only if `offerings` exists, and `0005_staff_url` gives the staff page link only to offerings that are already linked. Check the result with `flask --app server.main db check`.
 
 **The script replaces every table in the target.** Run it again only before the database goes live, for example right before switching courses over, to pick up changes made on the monorepo since the last copy.

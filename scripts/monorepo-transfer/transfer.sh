@@ -20,9 +20,16 @@ python3 -I - "$REPO/.env" "$TARGET" > "$LOAD" <<'PY'
 import sys, urllib.parse as u
 env = dict(l.strip().split("=", 1) for l in open(sys.argv[1]) if "=" in l and not l.lstrip().startswith("#"))
 q = lambda k: u.quote(env[k].strip('"\''), safe="")
+# pgloader doesn't decode %40 and needs a password, so rewrite the target for it:
+# "@@" is its escape for "@" (IAM users are emails), and a Cloud SQL proxy with
+# --auto-iam-authn ignores the password it's given.
+t = u.urlsplit(sys.argv[2])
+user = u.unquote(t.username or "").replace("@", "@@")
+password = t.password or "unused"
+target = f"postgresql://{user}:{password}@{t.hostname}:{t.port or 5432}{t.path}"
 print(f"""LOAD DATABASE
   FROM mysql://{q("SOURCE_MYSQL_USER")}:{q("SOURCE_MYSQL_PASSWORD")}@127.0.0.1:3307/sections
-  INTO {sys.argv[2]}
+  INTO {target}
 WITH include drop, create tables, create indexes, reset sequences, foreign keys
 -- Match the models: integer and boolean, not pgloader's bigint and smallint.
 CAST type int with extra auto_increment to serial drop typemod,
