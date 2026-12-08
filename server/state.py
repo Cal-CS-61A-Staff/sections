@@ -19,7 +19,7 @@ import flask
 from flask import Blueprint, abort, g, jsonify, render_template, request, current_app
 from flask_login import current_user, login_required
 from sqlalchemy import func
-from sqlalchemy.orm import joinedload, noload
+from sqlalchemy.orm import joinedload, lazyload, noload
 
 from server import canvas_service
 from server.canvas_tokens import current_token
@@ -535,7 +535,8 @@ def create_state_client(app: flask.Flask):
             number = int(section_id)
         else:
             number = None
-        section = Section.query.filter_by(id=number, course=get_course()).one_or_none() \
+        section = Section.query.filter_by(id=number, course=get_course()) \
+            .options(*Section.with_attendance()).one_or_none() \
             if number is not None and 0 < number <= 2**31 - 1 else None
         if section is None:
             raise Failure(f"Section #{section_id} doesn't exist in this course. It may have been deleted.")
@@ -803,7 +804,9 @@ def create_state_client(app: flask.Flask):
     @staff_required
     def set_attendance(session_id: str, students: str, status: Optional[str]):
         session_id = int(session_id)
-        session = Session.query.filter_by(id=session_id, course=get_course()).one()
+        # Only the section's TA is needed here, not its roster.
+        session = Session.query.filter_by(id=session_id, course=get_course()) \
+            .options(joinedload(Session.section).lazyload(Section.students)).one()
         check_can_edit(session.section)
         # None clears the students' attendance in the session.
         if status is not None:
