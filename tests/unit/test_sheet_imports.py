@@ -209,6 +209,19 @@ class EnrollmentImportTests(CourseTestCase):
             db.session.remove()
         self.assertEqual(User.query.filter(User.email.in_([long_email, "new@test"])).count(), 0)
 
+    def test_a_start_that_cant_be_read_names_the_row(self):
+        with self.assertRaisesRegex(Failure, "^" + re.escape("Row 3: Start time must be a time with am or pm")):
+            self.import_rows(["known@test", "Known", "staff@test", "Room", "M", "10:00a", "Lab"],
+                             ["new@test", "New", "staff@test", "Room", "M", "10:00", "Lab"])
+        db.session.rollback()
+        db.session.remove()
+        self.assertEqual(db.session.get(Section, self.section_id).students, [])
+
+    def test_a_sheet_with_only_its_header_changes_nothing(self):
+        self.import_rows()
+        self.assertEqual(User.query.count(), 2)  # the staff member and known
+        self.assertEqual(db.session.get(Section, self.section_id).students, [])
+
     def test_a_start_a_few_seconds_off_says_so(self):
         message = "Row 2: No section matches staff@test | Room | Mon 10:00:15 AM | Lab"
         with self.assertRaisesRegex(Failure, "^" + re.escape(message)):
