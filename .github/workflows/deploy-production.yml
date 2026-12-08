@@ -132,7 +132,22 @@ jobs:
           service: sections
           region: us-west1
           image: ${{ steps.image.outputs.image }}
-          flags: '--service-account=sections-app@production-cdss-web-apps.iam.gserviceaccount.com --max-instances=3'
+          # Scaling (see docs/developers.md, "Production scaling"):
+          # - min 1: one instance stays warm, so nobody waits for a cold start.
+          # - concurrency 8: one gunicorn worker with 8 threads (Dockerfile) handles 8
+          #   requests at a time; more would queue inside the instance instead of
+          #   making Cloud Run start another one.
+          # - max 10: each instance holds up to 8 database connections, so 80 at most,
+          #   within production-cdss-web-apps-1's max_connections (200, shared with
+          #   oh and seating). While a deploy shifts traffic, the old revision's
+          #   instances overlap the new one's, so avoid deploying during a rush.
+          # Removing a flag here doesn't reset it: set the new value (say
+          # --min-instances=0) for one deploy instead.
+          flags: >-
+            --service-account=sections-app@production-cdss-web-apps.iam.gserviceaccount.com
+            --min-instances=1
+            --max-instances=10
+            --concurrency=8
           # This file is the whole configuration: a variable or secret removed
           # here is removed from the service, not kept from an earlier deploy.
           env_vars_update_strategy: overwrite
