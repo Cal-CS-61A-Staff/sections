@@ -2,7 +2,8 @@ name: Production Deployment
 
 # Deploys a release tag (v*), pushed directly or by publishing a GitHub Release,
 # to production. Every deploy waits for approval in the `production` environment.
-# To redeploy or roll back, run this workflow from an older tag.
+# To redeploy or roll back, run this workflow from an older tag; manual runs
+# don't run migrations, so deploy new releases by pushing a tag.
 on:
   push:
     tags: ['v*']
@@ -34,9 +35,21 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Runs before the approval request, so a tag that can't be deployed never asks for one.
+  check-tag:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the release tag
+        run: |
+          # The environment only accepts v* tags, and the tag also names the
+          # release image, so it must be a valid Docker tag (no "+", for example).
+          if [ "$GITHUB_REF_TYPE" != tag ] || [[ ! "$GITHUB_REF_NAME" =~ ^v[A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::Deploy from a tag like v1.2.0 (letters, digits, '.', '_' and '-'), not $GITHUB_REF_TYPE '$GITHUB_REF_NAME'."
+            exit 1
+          fi
+
   deploy:
-    # The environment only accepts v* tags; this says so before asking for approval.
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: check-tag
     runs-on: ubuntu-latest
     environment:
       name: production
@@ -58,14 +71,15 @@ jobs:
         id: image
         run: |
           err=$(mktemp)
-          # Prints an image's digest. Returns 1 if it doesn't exist, and 2 on
-          # any other error (permissions, auth, a wrong path), which it shows.
+          # Prints an image's digest. Returns 1 if the repository has no such
+          # image, and 2 on any other error (permissions, auth, a repository
+          # that doesn't exist), which it shows.
           lookup() {
             if gcloud artifacts docker images describe "$1" \
                 --format='value(image_summary.digest)' 2>"$err"; then
               return 0
             fi
-            grep -qiE 'NOT_FOUND|not found' "$err" && return 1
+            grep -q 'Image not found' "$err" && return 1
             cat "$err" >&2
             return 2
           }
@@ -101,9 +115,9 @@ jobs:
             # image in a new index with a different digest.
             docker buildx imagetools create --prefer-index=false \
               --tag "$RELEASE_IMAGE:$GITHUB_SHA" "$STAGING_IMAGE@$digest"
-            copied=$(lookup "$RELEASE_IMAGE:$GITHUB_SHA")
+            copied=$(lookup "$RELEASE_IMAGE:$GITHUB_SHA") || true
             if [ "$copied" != "$digest" ]; then
-              echo "::error::The copy's digest ($copied) differs from staging's ($digest). Delete $RELEASE_IMAGE:$GITHUB_SHA before running this again, or a rerun will deploy the copy."
+              echo "::error::The copy's digest (${copied:-not found}) differs from staging's ($digest). Delete $RELEASE_IMAGE:$GITHUB_SHA before running this again, or a rerun will deploy the copy."
               exit 1
             fi
           fi
@@ -125,8 +139,11 @@ jobs:
           secrets_update_strategy: overwrite
           env_vars: |
             FLASK_ENV=production
-            # Migrations run when a new revision starts, before it takes traffic.
-            RUN_MIGRATIONS=true
+            # Migrations run when a new revision starts, before it takes traffic,
+            # but only for a pushed tag. A manual run redeploys or rolls back, and
+            # older code can't run `flask db upgrade` on a database that has a
+            # newer migration (it keeps serving that database without it).
+            RUN_MIGRATIONS=${{ github.event_name == 'push' }}
             CANVAS_SERVER_URL=https://bcourses.berkeley.edu/
             ADMIN_OVERRIDE_CANVAS_COURSE_ID=1549197
             GOOGLE_SERVICE_ACCOUNT_EMAIL=sections-app@production-cdss-web-apps.iam.gserviceaccount.com
