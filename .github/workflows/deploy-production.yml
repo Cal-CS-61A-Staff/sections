@@ -2,8 +2,10 @@ name: Production Deployment
 
 # Deploys a release tag (v*), pushed directly or by publishing a GitHub Release,
 # to production. Every deploy waits for approval in the `production` environment.
-# To redeploy or roll back, run this workflow from an older tag; manual runs
-# don't run migrations, so deploy new releases by pushing a tag.
+# To redeploy or roll back, run this workflow from an older tag. Manual runs
+# don't run migrations, so deploy new releases by pushing a tag: a manual run of
+# a tag with migrations production doesn't have is refused (see
+# docs/developers.md).
 on:
   push:
     tags: ['v*']
@@ -11,8 +13,6 @@ on:
 
 permissions:
   contents: read
-  # Lets google-github-actions/auth exchange GitHub's OIDC token for GCP credentials.
-  id-token: write
 
 env:
   # Keyless auth via Workload Identity Federation. Only jobs in this repository's
@@ -54,6 +54,11 @@ jobs:
     environment:
       name: production
       url: ${{ steps.deploy.outputs.url }}
+    permissions:
+      contents: read
+      # Lets google-github-actions/auth exchange GitHub's OIDC token for GCP
+      # credentials. Only this job needs it, so check-tag can't mint a token.
+      id-token: write
     steps:
       - id: auth
         uses: google-github-actions/auth@v3
@@ -64,6 +69,32 @@ jobs:
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@v3
 
+      # A manual run doesn't run migrations (RUN_MIGRATIONS below), so it can only
+      # deploy code whose migrations the database already has. Production's ready
+      # revision says which commit's migrations those are: the deploy action
+      # labels every revision with its commit-sha.
+      - name: Check out the history, for the migration check
+        if: github.event_name != 'push'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check the database has this tag's migrations
+        if: github.event_name != 'push'
+        run: |
+          ready=$(gcloud run services describe sections --region=us-west1 --format='value(status.latestReadyRevisionName)')
+          deployed=$(gcloud run revisions describe "$ready" --region=us-west1 --format='value(metadata.labels.commit-sha)')
+          if [ -z "$deployed" ] || ! git cat-file -e "$deployed^{commit}" 2>/dev/null; then
+            echo "::error::Can't tell which commit production's revision $ready runs (commit-sha label: '${deployed:-none}'), so can't check that the database has $GITHUB_REF_NAME's migrations. Deploy by pushing a tag."
+            exit 1
+          fi
+          # --no-renames: a new migration that looks like a deleted one is still new.
+          added=$(git diff --no-renames --name-only --diff-filter=A "$deployed" "$GITHUB_SHA" -- server/migrations/versions/)
+          if [ -n "$added" ]; then
+            echo "::error::$GITHUB_REF_NAME has migrations that production's database doesn't (it runs $deployed): $(echo $added). A manual run doesn't run migrations, so every page would return 503. Re-run this tag's own push run instead, which does."
+            exit 1
+          fi
+
       - name: Let Docker use Artifact Registry
         run: gcloud auth configure-docker us-west1-docker.pkg.dev --quiet
 
@@ -71,9 +102,10 @@ jobs:
         id: image
         run: |
           err=$(mktemp)
-          # Prints an image's digest. Returns 1 if the repository has no such
-          # image, and 2 on any other error (permissions, auth, a repository
-          # that doesn't exist), which it shows.
+          # Prints an image's digest. Returns 1 if it isn't found, and 2 on any
+          # other error (permissions, auth), which it shows. gcloud reports any
+          # 404 as "Image not found", so a repository or project that doesn't
+          # exist also returns 1: the staging path is checked separately below.
           lookup() {
             if gcloud artifacts docker images describe "$1" \
                 --format='value(image_summary.digest)' 2>"$err"; then
@@ -93,9 +125,18 @@ jobs:
           fi
 
           if [ "$status" = 1 ]; then
+            # Fail now rather than wait 15 minutes if STAGING_IMAGE is wrong: a
+            # missing repository is an error, and a wrong image name has no images.
+            if [ -z "$(gcloud artifacts docker images list "$STAGING_IMAGE" --limit=1 --format='value(version)')" ]; then
+              echo "::error::$STAGING_IMAGE has no images at all. Check STAGING_IMAGE in this workflow."
+              exit 1
+            fi
             # A tag on a just-merged commit can arrive before staging's build
-            # finishes, so wait up to 15 minutes for its image.
-            for attempt in $(seq 1 30); do
+            # finishes, so wait up to 15 minutes for its image. A manual run is
+            # of an older tag, which staging has built or never will: look once.
+            attempts=30
+            [ "$GITHUB_EVENT_NAME" = push ] || attempts=1
+            for attempt in $(seq 1 "$attempts"); do
               status=0
               digest=$(lookup "$STAGING_IMAGE:$GITHUB_SHA") || status=$?
               [ "$status" = 0 ] && break
@@ -103,9 +144,15 @@ jobs:
                 echo "::error::Couldn't look up $STAGING_IMAGE:$GITHUB_SHA (error above)."
                 exit 1
               fi
-              echo "No staging image for $GITHUB_SHA yet; waiting."
-              sleep 30
+              if [ "$attempt" -lt "$attempts" ]; then
+                echo "No staging image for $GITHUB_SHA yet; waiting."
+                sleep 30
+              fi
             done
+            if [ "$status" != 0 ] && [ "$GITHUB_EVENT_NAME" != push ]; then
+              echo "::error::Neither production nor staging has an image of $GITHUB_REF_NAME ($GITHUB_SHA): it was never deployed, and staging has deleted its image. Roll back to a tag that production deployed."
+              exit 1
+            fi
             if [ "$status" != 0 ]; then
               echo "::error::Staging has no image of $GITHUB_SHA. Tag a commit on main that staging has built."
               exit 1
@@ -157,7 +204,10 @@ jobs:
             # Migrations run when a new revision starts, before it takes traffic,
             # but only for a pushed tag. A manual run redeploys or rolls back, and
             # older code can't run `flask db upgrade` on a database that has a
-            # newer migration (it keeps serving that database without it).
+            # newer migration (it keeps serving that database without it). A
+            # manual run of a tag with new migrations is refused above. Re-running
+            # an older tag's push run counts as a push, so it fails
+            # (docs/developers.md).
             RUN_MIGRATIONS=${{ github.event_name == 'push' }}
             CANVAS_SERVER_URL=https://bcourses.berkeley.edu/
             ADMIN_OVERRIDE_CANVAS_COURSE_ID=1549197
