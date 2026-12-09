@@ -89,7 +89,7 @@ The workflow's `flags` set production's scaling. Change them there, not in the C
 
 - **Min instances 1:** one instance stays warm, so nobody waits for a cold start.
 - **Concurrency 8:** each instance runs one gunicorn worker with 8 threads (see the Dockerfile), so it handles 8 requests at a time. With Cloud Run's default of 80, extra requests would queue inside a busy instance instead of starting another one.
-- **Max instances 10:** each instance holds up to 8 database connections, so sections uses at most 80. `production-cdss-web-apps-1` allows 200 (`max_connections`), shared with oh and seating. While a deploy shifts traffic, the old revision's instances keep their connections, so a deploy during a rush can briefly need twice as many. Avoid releasing while enrollment is open.
+- **Max instances 10:** each instance holds up to 8 database connections, so sections uses at most 80: one per thread, since a request uses one at a time. `server/config.py` caps the pool at that (`pool_size` is `GUNICORN_THREADS`, no overflow), so more threads or `WEB_CONCURRENCY` workers raise it. `production-cdss-web-apps-1` allows 200 (`max_connections`), shared with oh (up to 90) and seating. While a deploy shifts traffic, the old revision's instances keep their connections, so a deploy during a rush can briefly need twice as many. Avoid releasing while enrollment is open.
 
 Python runs one thread at a time per worker, so an instance's throughput is set by CPU, not threads. A course page load (`refresh_state`) takes about 100 ms for CS 61A's 1,700 students and 120 sections, so an instance serves about 10 a second. Ten instances serve about 100 a second.
 
